@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+
+/fintech-radar
+/app
+/bin/
+/dist/
+*.test
+coverage.out
+
+.DS_Store
