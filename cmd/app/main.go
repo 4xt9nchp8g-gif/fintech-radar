@@ -2,9 +2,10 @@ package main
 
 import (
 	"context"
-	"fintech-radar/internal/service"
+	"fintech-radar/internal/handler"
 	"fintech-radar/internal/storage"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
@@ -19,6 +20,7 @@ func main() {
 		return
 	}
 
+	// Подключение PostgreSQL
 	pgCtx, cancelPG := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelPG()
 
@@ -33,47 +35,33 @@ func main() {
 		fmt.Println("Ошибка подключения к PostgreSQL:", err)
 		return
 	}
+
 	fmt.Println("PostgreSQL подключён")
+
+	// Подключение Redis
 	rdb := redis.NewClient(&redis.Options{
 		Addr: "127.0.0.1:6379",
 	})
 	defer rdb.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	start := time.Now()
-	pong, err := rdb.Ping(ctx).Result()
-	fmt.Println("ВРемя вызова пинг:", time.Since(start))
-	if err != nil {
-		fmt.Println("Ошибка при подключении к Redis:", err)
+
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		fmt.Println("Ошибка подключения к Redis:", err)
 		return
 	}
-	fmt.Println(pong)
+
+	fmt.Println("Redis подключён")
+
+	// Создание роутера
 	queries := storage.New(pool)
+	router := handler.NewRouter(rdb, queries)
 
-	today := time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC)
-	salaryDate := today.AddDate(0, 0, 15)
+	// Запуск HTTP-сервера
+	fmt.Println("HTTP-сервер запущен на :8080")
 
-	// Удаляем старый кэш, чтобы первый вызов точно рассчитывал лимит.
-	if err := service.InvalidateUserStatus(context.Background(), rdb, 1); err != nil {
-		fmt.Println("Ошибка удаления кэша:", err)
-		return
-	}
-
-	for i := 1; i <= 2; i++ {
-		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		start := time.Now()
-
-		limit, err := service.GetUserStatus(
-			checkCtx, rdb, queries, 1, today, salaryDate,
-		)
-
-		elapsed := time.Since(start)
-		checkCancel()
-
-		if err != nil {
-			fmt.Println("Ошибка получения лимита:", err)
-			return
-		}
-		fmt.Printf("Вызов %d: лимит %d коп./день, время %s\n", i, limit, elapsed)
+	if err := http.ListenAndServe(":8080", router); err != nil {
+		fmt.Println("Ошибка HTTP-сервера:", err)
 	}
 }

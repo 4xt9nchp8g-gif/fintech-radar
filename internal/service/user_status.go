@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fintech-radar/internal/domain"
 	"fintech-radar/internal/storage"
@@ -40,6 +41,12 @@ func calculateUserLimit(
 	return result_sum, nil
 }
 
+type cachedUserStatus struct {
+	Today      string `json:"today"`
+	SalaryDate string `json:"salary_date"`
+	Limit      int64  `json:"limit"`
+}
+
 // GetUserStatus возвращает дневной лимит пользователя в копейках.
 // Сначала читает лимит из Redis. При промахе рассчитывает его и кэширует на час.
 func GetUserStatus(
@@ -50,23 +57,51 @@ func GetUserStatus(
 	today, salaryDate time.Time,
 ) (int64, error) {
 	key := fmt.Sprintf("user:status:%d", userID)
-	limit, err := rdb.Get(ctx, key).Int64()
-	// Нулевой лимит тоже может быть в кэше. Попадание определяем по err.
+
+	todayStr := today.Format("2006-01-02")
+	salaryStr := salaryDate.Format("2006-01-02")
+
+	// Проверяем кэш
+	value, err := rdb.Get(ctx, key).Result()
+
 	if err == nil {
-		return limit, nil
-	}
-	if errors.Is(err, redis.Nil) {
-		res, err := calculateUserLimit(ctx, queries, userID, today, salaryDate)
-		if err != nil {
-			return 0, fmt.Errorf("РАссчитать лимит: %w", err)
+		var cached cachedUserStatus
+
+		if json.Unmarshal([]byte(value), &cached) == nil &&
+			cached.Today == todayStr &&
+			cached.SalaryDate == salaryStr {
+			return cached.Limit, nil
 		}
-		if err := rdb.Set(ctx, key, res, time.Hour).Err(); err != nil {
-			return 0, fmt.Errorf("сохранить статус в Redis: %w", err)
-		}
-		return res, nil
-	} else {
+	} else if !errors.Is(err, redis.Nil) {
 		return 0, fmt.Errorf("прочитать статус из Redis: %w", err)
 	}
+
+	// Рассчитываем лимит
+	limit, err := calculateUserLimit(
+		ctx, queries, userID, today, salaryDate,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("рассчитать лимит: %w", err)
+	}
+
+	// Подготавливаем данные для кэша
+	cached := cachedUserStatus{
+		Today:      todayStr,
+		SalaryDate: salaryStr,
+		Limit:      limit,
+	}
+
+	data, err := json.Marshal(cached)
+	if err != nil {
+		return 0, fmt.Errorf("сериализация кэша: %w", err)
+	}
+
+	// Сохраняем кэш на час
+	if err := rdb.Set(ctx, key, data, time.Hour).Err(); err != nil {
+		return 0, fmt.Errorf("сохранить статус в Redis: %w", err)
+	}
+
+	return limit, nil
 }
 
 // удаляем ключ после изменения баланса

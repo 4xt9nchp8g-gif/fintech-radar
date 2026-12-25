@@ -190,6 +190,48 @@ func (q *Queries) ListSpendingIntentsUntil(ctx context.Context, arg ListSpending
 	return items, nil
 }
 
+const listUpcomingObligations = `-- name: ListUpcomingObligations :many
+SELECT due_date,amount_cents
+FROM obligations
+WHERE user_id = $1
+  AND due_date >= $2
+  AND due_date < $3
+ORDER BY due_date
+`
+
+type ListUpcomingObligationsParams struct {
+	UserID   int64
+	FromDate pgtype.Date
+	ToDate   pgtype.Date
+}
+
+type ListUpcomingObligationsRow struct {
+	DueDate     pgtype.Date
+	AmountCents int64
+}
+
+// Получение списка обязательных платежей пользователя
+// за указанный период для расчёта финансового прогноза.
+func (q *Queries) ListUpcomingObligations(ctx context.Context, arg ListUpcomingObligationsParams) ([]ListUpcomingObligationsRow, error) {
+	rows, err := q.db.Query(ctx, listUpcomingObligations, arg.UserID, arg.FromDate, arg.ToDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUpcomingObligationsRow
+	for rows.Next() {
+		var i ListUpcomingObligationsRow
+		if err := rows.Scan(&i.DueDate, &i.AmountCents); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockAccountForUpdate = `-- name: LockAccountForUpdate :one
 SELECT id, user_id, name, balance_cents, updated_at FROM accounts
 WHERE id = $1 AND user_id = $2

@@ -25,6 +25,9 @@ type Querier interface {
 	GetUserTotalBalance(ctx context.Context, userID int64) (int64, error)
 	//выбрать запланированные траты пользователя по дату включительно
 	ListSpendingIntentsUntil(ctx context.Context, arg ListSpendingIntentsUntilParams) ([]ListSpendingIntentsUntilRow, error)
+	// Получение списка обязательных платежей пользователя
+	// за указанный период для расчёта финансового прогноза.
+	ListUpcomingObligations(ctx context.Context, arg ListUpcomingObligationsParams) ([]ListUpcomingObligationsRow, error)
 	//выбрать аккануты для блокировки
 	LockAccountForUpdate(ctx context.Context, arg LockAccountForUpdateParams) (Account, error)
 }

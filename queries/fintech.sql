@@ -55,3 +55,13 @@ FROM obligations
 WHERE user_id = $1 AND due_date >= $2 AND due_date < $3;
 
 
+-- Получение списка обязательных платежей пользователя
+-- за указанный период для расчёта финансового прогноза.
+-- name: ListUpcomingObligations :many
+SELECT due_date,amount_cents
+FROM obligations
+WHERE user_id = sqlc.arg(user_id)
+  AND due_date >= sqlc.arg(from_date)
+  AND due_date < sqlc.arg(to_date)
+ORDER BY due_date;
+
