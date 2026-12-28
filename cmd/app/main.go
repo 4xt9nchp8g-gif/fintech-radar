@@ -4,6 +4,7 @@ import (
 	"context"
 	"fintech-radar/internal/handler"
 	"fintech-radar/internal/storage"
+	"fintech-radar/internal/telegram"
 	"fmt"
 	"net/http"
 	"os"
@@ -57,11 +58,25 @@ func main() {
 	// Создание роутера
 	queries := storage.New(pool)
 	router := handler.NewRouter(rdb, queries)
+	// Запуск Telegram-бота в отдельной горутине.
+	botToken := os.Getenv("BOT_TOKEN")
 
+	botCtx, stopBot := context.WithCancel(context.Background())
+	defer stopBot()
+
+	if botToken != "" {
+		go func() {
+			if err := telegram.Run(botCtx, botToken, pool, rdb); err != nil {
+				fmt.Println("Ошибка Telegram-бота:", err)
+			}
+		}()
+	} else {
+		fmt.Println("BOT_TOKEN не задан, Telegram-бот отключён")
+	}
 	// Запуск HTTP-сервера
-	fmt.Println("HTTP-сервер запущен на :8080")
+	fmt.Println("HTTP-сервер запущен на 127.0.0.1:8081")
 
-	if err := http.ListenAndServe(":8080", router); err != nil {
+	if err := http.ListenAndServe("127.0.0.1:8081", router); err != nil {
 		fmt.Println("Ошибка HTTP-сервера:", err)
 	}
 }

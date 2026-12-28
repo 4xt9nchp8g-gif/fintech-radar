@@ -14,6 +14,7 @@ type Account struct {
 	Name         string
 	BalanceCents int64
 	UpdatedAt    pgtype.Timestamptz
+	IsDefault    bool
 }
 
 type Obligation struct {
@@ -33,7 +34,11 @@ type SpendingIntent struct {
 }
 
 type User struct {
-	ID         int64
-	TelegramID int64
-	CreatedAt  pgtype.Timestamptz
+	ID              int64
+	TelegramID      int64
+	CreatedAt       pgtype.Timestamptz
+	NextIncomeDate  pgtype.Date
+	NextIncomeCents pgtype.Int8
+	HomeLatitude    pgtype.Float8
+	HomeLongitude   pgtype.Float8
 }

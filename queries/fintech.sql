@@ -65,3 +65,57 @@ WHERE user_id = sqlc.arg(user_id)
   AND due_date < sqlc.arg(to_date)
 ORDER BY due_date;
 
+
+-- Создаём пользователя при первой регистрации.
+-- name: CreateUserIfNotExists :exec
+INSERT INTO users(telegram_id)
+VALUES ($1)
+ON CONFLICT (telegram_id) DO NOTHING;
+
+
+-- Получение юзера по айди в телеграмме
+-- name: GetUserIDByTelegramID :one
+SELECT id
+FROM users
+WHERE telegram_id = $1;
+
+--создаем основной счет юзера
+-- name: CreateDefaultAccount :exec
+INSERT INTO accounts(user_id,name,is_default)
+VALUES ($1,'Основной', TRUE)
+ON CONFLICT (user_id)
+WHERE is_default = TRUE
+DO NOTHING;
+
+--обновляем дату и сумму зарплаты конкретного пользователя
+-- name: SetIncomeSettings :exec
+UPDATE users
+SET next_income_date = $2,
+    next_income_cents = $3
+WHERE id = $1;
+
+--Получаем настройки ожидаеомго дохода пользователя
+-- name: GetIncomeSettings :one
+SELECT next_income_date,next_income_cents
+FROM users
+WHERE id = $1;
+
+-- Сохраняем домашнюю геопозицию пользователя.
+-- name: SetHomeLocation :exec
+UPDATE users
+SET home_latitude = $2,
+    home_longitude = $3
+WHERE id = $1;
+
+-- Получаем домашнюю геопозицию пользователя.
+-- name: GetHomeLocation :one
+SELECT home_latitude, home_longitude
+FROM users
+WHERE id = $1;
+
+-- Удаляем сохранённую домашнюю геопозицию.
+-- name: DeleteHomeLocation :exec
+UPDATE users
+SET home_latitude = NULL,
+    home_longitude = NULL
+WHERE id = $1;
