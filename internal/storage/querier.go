@@ -9,18 +9,30 @@ import (
 )
 
 type Querier interface {
+	//создаем основной счет юзера
+	CreateDefaultAccount(ctx context.Context, userID int64) error
 	//записать обязатальный будущий платеж пользователя
 	CreateObligation(ctx context.Context, arg CreateObligationParams) (int64, error)
 	//сохраняем пользователя
 	CreateUser(ctx context.Context, telegramID int64) (int64, error)
+	// Создаём пользователя при первой регистрации.
+	CreateUserIfNotExists(ctx context.Context, telegramID int64) error
 	//зачисление средств на счет пользователя
 	CreditAccount(ctx context.Context, arg CreditAccountParams) (int64, error)
 	//списание средств с счета пользователя
 	DebitAccount(ctx context.Context, arg DebitAccountParams) (int64, error)
+	// Удаляем сохранённую домашнюю геопозицию.
+	DeleteHomeLocation(ctx context.Context, id int64) error
 	//получаем конкртеный счет конкретного владельца
 	GetAccountBalance(ctx context.Context, arg GetAccountBalanceParams) (int64, error)
+	// Получаем домашнюю геопозицию пользователя.
+	GetHomeLocation(ctx context.Context, id int64) (GetHomeLocationRow, error)
+	//Получаем настройки ожидаеомго дохода пользователя
+	GetIncomeSettings(ctx context.Context, id int64) (GetIncomeSettingsRow, error)
 	//считаем обязательные расходы пользователя до зарплаты
 	GetUpcomingBillsSum(ctx context.Context, arg GetUpcomingBillsSumParams) (int64, error)
+	// Получение юзера по айди в телеграмме
+	GetUserIDByTelegramID(ctx context.Context, telegramID int64) (int64, error)
 	//берем общий баланс пользователя
 	GetUserTotalBalance(ctx context.Context, userID int64) (int64, error)
 	//выбрать запланированные траты пользователя по дату включительно
@@ -30,6 +42,10 @@ type Querier interface {
 	ListUpcomingObligations(ctx context.Context, arg ListUpcomingObligationsParams) ([]ListUpcomingObligationsRow, error)
 	//выбрать аккануты для блокировки
 	LockAccountForUpdate(ctx context.Context, arg LockAccountForUpdateParams) (Account, error)
+	// Сохраняем домашнюю геопозицию пользователя.
+	SetHomeLocation(ctx context.Context, arg SetHomeLocationParams) error
+	//обновляем дату и сумму зарплаты конкретного пользователя
+	SetIncomeSettings(ctx context.Context, arg SetIncomeSettingsParams) error
 }
 
 var _ Querier = (*Queries)(nil)

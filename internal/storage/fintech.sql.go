@@ -11,6 +11,20 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const createDefaultAccount = `-- name: CreateDefaultAccount :exec
+INSERT INTO accounts(user_id,name,is_default)
+VALUES ($1,'Основной', TRUE)
+ON CONFLICT (user_id)
+WHERE is_default = TRUE
+DO NOTHING
+`
+
+// создаем основной счет юзера
+func (q *Queries) CreateDefaultAccount(ctx context.Context, userID int64) error {
+	_, err := q.db.Exec(ctx, createDefaultAccount, userID)
+	return err
+}
+
 const createObligation = `-- name: CreateObligation :one
 INSERT INTO obligations(user_id,title,amount_cents,due_date)
 VALUES ($1,$2,$3,$4)
@@ -49,6 +63,18 @@ func (q *Queries) CreateUser(ctx context.Context, telegramID int64) (int64, erro
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const createUserIfNotExists = `-- name: CreateUserIfNotExists :exec
+INSERT INTO users(telegram_id)
+VALUES ($1)
+ON CONFLICT (telegram_id) DO NOTHING
+`
+
+// Создаём пользователя при первой регистрации.
+func (q *Queries) CreateUserIfNotExists(ctx context.Context, telegramID int64) error {
+	_, err := q.db.Exec(ctx, createUserIfNotExists, telegramID)
+	return err
 }
 
 const creditAccount = `-- name: CreditAccount :one
@@ -93,6 +119,19 @@ func (q *Queries) DebitAccount(ctx context.Context, arg DebitAccountParams) (int
 	return balance_cents, err
 }
 
+const deleteHomeLocation = `-- name: DeleteHomeLocation :exec
+UPDATE users
+SET home_latitude = NULL,
+    home_longitude = NULL
+WHERE id = $1
+`
+
+// Удаляем сохранённую домашнюю геопозицию.
+func (q *Queries) DeleteHomeLocation(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, deleteHomeLocation, id)
+	return err
+}
+
 const getAccountBalance = `-- name: GetAccountBalance :one
 SELECT balance_cents 
 FROM accounts
@@ -110,6 +149,44 @@ func (q *Queries) GetAccountBalance(ctx context.Context, arg GetAccountBalancePa
 	var balance_cents int64
 	err := row.Scan(&balance_cents)
 	return balance_cents, err
+}
+
+const getHomeLocation = `-- name: GetHomeLocation :one
+SELECT home_latitude, home_longitude
+FROM users
+WHERE id = $1
+`
+
+type GetHomeLocationRow struct {
+	HomeLatitude  pgtype.Float8
+	HomeLongitude pgtype.Float8
+}
+
+// Получаем домашнюю геопозицию пользователя.
+func (q *Queries) GetHomeLocation(ctx context.Context, id int64) (GetHomeLocationRow, error) {
+	row := q.db.QueryRow(ctx, getHomeLocation, id)
+	var i GetHomeLocationRow
+	err := row.Scan(&i.HomeLatitude, &i.HomeLongitude)
+	return i, err
+}
+
+const getIncomeSettings = `-- name: GetIncomeSettings :one
+SELECT next_income_date,next_income_cents
+FROM users
+WHERE id = $1
+`
+
+type GetIncomeSettingsRow struct {
+	NextIncomeDate  pgtype.Date
+	NextIncomeCents pgtype.Int8
+}
+
+// Получаем настройки ожидаеомго дохода пользователя
+func (q *Queries) GetIncomeSettings(ctx context.Context, id int64) (GetIncomeSettingsRow, error) {
+	row := q.db.QueryRow(ctx, getIncomeSettings, id)
+	var i GetIncomeSettingsRow
+	err := row.Scan(&i.NextIncomeDate, &i.NextIncomeCents)
+	return i, err
 }
 
 const getUpcomingBillsSum = `-- name: GetUpcomingBillsSum :one
@@ -130,6 +207,20 @@ func (q *Queries) GetUpcomingBillsSum(ctx context.Context, arg GetUpcomingBillsS
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const getUserIDByTelegramID = `-- name: GetUserIDByTelegramID :one
+SELECT id
+FROM users
+WHERE telegram_id = $1
+`
+
+// Получение юзера по айди в телеграмме
+func (q *Queries) GetUserIDByTelegramID(ctx context.Context, telegramID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, getUserIDByTelegramID, telegramID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getUserTotalBalance = `-- name: GetUserTotalBalance :one
@@ -233,7 +324,7 @@ func (q *Queries) ListUpcomingObligations(ctx context.Context, arg ListUpcomingO
 }
 
 const lockAccountForUpdate = `-- name: LockAccountForUpdate :one
-SELECT id, user_id, name, balance_cents, updated_at FROM accounts
+SELECT id, user_id, name, balance_cents, updated_at, is_default FROM accounts
 WHERE id = $1 AND user_id = $2
 FOR UPDATE
 `
@@ -253,6 +344,45 @@ func (q *Queries) LockAccountForUpdate(ctx context.Context, arg LockAccountForUp
 		&i.Name,
 		&i.BalanceCents,
 		&i.UpdatedAt,
+		&i.IsDefault,
 	)
 	return i, err
+}
+
+const setHomeLocation = `-- name: SetHomeLocation :exec
+UPDATE users
+SET home_latitude = $2,
+    home_longitude = $3
+WHERE id = $1
+`
+
+type SetHomeLocationParams struct {
+	ID            int64
+	HomeLatitude  pgtype.Float8
+	HomeLongitude pgtype.Float8
+}
+
+// Сохраняем домашнюю геопозицию пользователя.
+func (q *Queries) SetHomeLocation(ctx context.Context, arg SetHomeLocationParams) error {
+	_, err := q.db.Exec(ctx, setHomeLocation, arg.ID, arg.HomeLatitude, arg.HomeLongitude)
+	return err
+}
+
+const setIncomeSettings = `-- name: SetIncomeSettings :exec
+UPDATE users
+SET next_income_date = $2,
+    next_income_cents = $3
+WHERE id = $1
+`
+
+type SetIncomeSettingsParams struct {
+	ID              int64
+	NextIncomeDate  pgtype.Date
+	NextIncomeCents pgtype.Int8
+}
+
+// обновляем дату и сумму зарплаты конкретного пользователя
+func (q *Queries) SetIncomeSettings(ctx context.Context, arg SetIncomeSettingsParams) error {
+	_, err := q.db.Exec(ctx, setIncomeSettings, arg.ID, arg.NextIncomeDate, arg.NextIncomeCents)
+	return err
 }
