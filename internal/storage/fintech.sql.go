@@ -11,6 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countUserTransactions = `-- name: CountUserTransactions :one
+SELECT COUNT(*)::BIGINT
+FROM transactions AS t
+JOIN accounts AS a ON t.account_id = a.id
+WHERE a.user_id = $1
+  AND t.reverses_transaction_id IS NULL
+`
+
+func (q *Queries) CountUserTransactions(ctx context.Context, userID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, countUserTransactions, userID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createDefaultAccount = `-- name: CreateDefaultAccount :exec
 INSERT INTO accounts(user_id,name,is_default)
 VALUES ($1,'Основной', TRUE)
@@ -45,6 +60,73 @@ func (q *Queries) CreateObligation(ctx context.Context, arg CreateObligationPara
 		arg.Title,
 		arg.AmountCents,
 		arg.DueDate,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const createScheduledObligation = `-- name: CreateScheduledObligation :one
+INSERT INTO obligations(
+    user_id,
+    title,
+    amount_cents,
+    due_date,
+    is_recurring, anchor_day, category_id ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id
+`
+
+type CreateScheduledObligationParams struct {
+	UserID      int64
+	Title       string
+	AmountCents int64
+	DueDate     pgtype.Date
+	IsRecurring bool
+	AnchorDay   pgtype.Int2
+	CategoryID  string
+}
+
+// Создать разовый или ежемесячный платёж
+func (q *Queries) CreateScheduledObligation(ctx context.Context, arg CreateScheduledObligationParams) (int64, error) {
+	row := q.db.QueryRow(ctx, createScheduledObligation,
+		arg.UserID,
+		arg.Title,
+		arg.AmountCents,
+		arg.DueDate,
+		arg.IsRecurring,
+		arg.AnchorDay,
+		arg.CategoryID,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const createTransaction = `-- name: CreateTransaction :one
+INSERT INTO transactions(operation_id,account_id,type,amount_cents,category,description)
+VALUES ($1,$2,$3,$4,$5,$6)
+ON CONFLICT (operation_id) DO NOTHING
+RETURNING id
+`
+
+type CreateTransactionParams struct {
+	OperationID pgtype.UUID
+	AccountID   int64
+	Type        string
+	AmountCents int64
+	Category    string
+	Description pgtype.Text
+}
+
+// Записать финансовую операцию
+func (q *Queries) CreateTransaction(ctx context.Context, arg CreateTransactionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, createTransaction,
+		arg.OperationID,
+		arg.AccountID,
+		arg.Type,
+		arg.AmountCents,
+		arg.Category,
+		arg.Description,
 	)
 	var id int64
 	err := row.Scan(&id)
@@ -132,8 +214,29 @@ func (q *Queries) DeleteHomeLocation(ctx context.Context, id int64) error {
 	return err
 }
 
+const deleteUnpaidObligation = `-- name: DeleteUnpaidObligation :one
+DELETE FROM obligations
+WHERE id = $1
+  AND user_id = $2
+  AND paid_at IS NULL
+RETURNING id
+`
+
+type DeleteUnpaidObligationParams struct {
+	ID     int64
+	UserID int64
+}
+
+// Удалить неоплаченное обязательство
+func (q *Queries) DeleteUnpaidObligation(ctx context.Context, arg DeleteUnpaidObligationParams) (int64, error) {
+	row := q.db.QueryRow(ctx, deleteUnpaidObligation, arg.ID, arg.UserID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getAccountBalance = `-- name: GetAccountBalance :one
-SELECT balance_cents 
+SELECT balance_cents
 FROM accounts
 WHERE id = $1 AND user_id = $2
 `
@@ -149,6 +252,26 @@ func (q *Queries) GetAccountBalance(ctx context.Context, arg GetAccountBalancePa
 	var balance_cents int64
 	err := row.Scan(&balance_cents)
 	return balance_cents, err
+}
+
+const getDefaultAccount = `-- name: GetDefaultAccount :one
+SELECT id, name, balance_cents
+FROM accounts
+WHERE user_id = $1 AND is_default = TRUE
+`
+
+type GetDefaultAccountRow struct {
+	ID           int64
+	Name         string
+	BalanceCents int64
+}
+
+// Получить основной счёт пользователя
+func (q *Queries) GetDefaultAccount(ctx context.Context, userID int64) (GetDefaultAccountRow, error) {
+	row := q.db.QueryRow(ctx, getDefaultAccount, userID)
+	var i GetDefaultAccountRow
+	err := row.Scan(&i.ID, &i.Name, &i.BalanceCents)
+	return i, err
 }
 
 const getHomeLocation = `-- name: GetHomeLocation :one
@@ -189,21 +312,133 @@ func (q *Queries) GetIncomeSettings(ctx context.Context, id int64) (GetIncomeSet
 	return i, err
 }
 
+const getObligationByID = `-- name: GetObligationByID :one
+SELECT id, user_id, title, amount_cents, due_date, is_recurring, anchor_day, paid_at, paid_transaction_id, category_id
+FROM obligations
+WHERE id = $1 AND user_id = $2
+`
+
+type GetObligationByIDParams struct {
+	ID     int64
+	UserID int64
+}
+
+// Получить конкретное обязательство пользователя
+func (q *Queries) GetObligationByID(ctx context.Context, arg GetObligationByIDParams) (Obligation, error) {
+	row := q.db.QueryRow(ctx, getObligationByID, arg.ID, arg.UserID)
+	var i Obligation
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Title,
+		&i.AmountCents,
+		&i.DueDate,
+		&i.IsRecurring,
+		&i.AnchorDay,
+		&i.PaidAt,
+		&i.PaidTransactionID,
+		&i.CategoryID,
+	)
+	return i, err
+}
+
+const getPaidObligationForReversal = `-- name: GetPaidObligationForReversal :one
+SELECT o.id, o.user_id, o.title, o.amount_cents, o.due_date, o.is_recurring, o.anchor_day, o.paid_at, o.paid_transaction_id, o.category_id
+FROM obligations AS o
+JOIN transactions AS t ON t.id = o.paid_transaction_id
+WHERE t.id = $1
+  AND o.user_id = $2
+  AND o.paid_at IS NOT NULL
+FOR UPDATE OF o
+`
+
+type GetPaidObligationForReversalParams struct {
+	TransactionID int64
+	UserID        int64
+}
+
+func (q *Queries) GetPaidObligationForReversal(ctx context.Context, arg GetPaidObligationForReversalParams) (Obligation, error) {
+	row := q.db.QueryRow(ctx, getPaidObligationForReversal, arg.TransactionID, arg.UserID)
+	var i Obligation
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Title,
+		&i.AmountCents,
+		&i.DueDate,
+		&i.IsRecurring,
+		&i.AnchorDay,
+		&i.PaidAt,
+		&i.PaidTransactionID,
+		&i.CategoryID,
+	)
+	return i, err
+}
+
+const getTransactionByOperationID = `-- name: GetTransactionByOperationID :one
+SELECT t.id, t.operation_id, t.account_id, t.type, t.amount_cents, t.category, t.description, t.created_at, t.reverses_transaction_id, t.category_id
+FROM transactions AS t
+JOIN accounts AS a ON t.account_id = a.id
+WHERE t.operation_id = $1 AND a.user_id = $2
+`
+
+type GetTransactionByOperationIDParams struct {
+	OperationID pgtype.UUID
+	UserID      int64
+}
+
+// Получить ранее выполненную операцию пользователя
+func (q *Queries) GetTransactionByOperationID(ctx context.Context, arg GetTransactionByOperationIDParams) (Transaction, error) {
+	row := q.db.QueryRow(ctx, getTransactionByOperationID, arg.OperationID, arg.UserID)
+	var i Transaction
+	err := row.Scan(
+		&i.ID,
+		&i.OperationID,
+		&i.AccountID,
+		&i.Type,
+		&i.AmountCents,
+		&i.Category,
+		&i.Description,
+		&i.CreatedAt,
+		&i.ReversesTransactionID,
+		&i.CategoryID,
+	)
+	return i, err
+}
+
+const getTransactionReversal = `-- name: GetTransactionReversal :one
+SELECT r.id
+FROM transactions AS r
+JOIN transactions AS original
+    ON r.reverses_transaction_id = original.id
+WHERE original.id = $1
+`
+
+// Проверить, отменялась ли операция ранее.
+func (q *Queries) GetTransactionReversal(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, getTransactionReversal, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const getUpcomingBillsSum = `-- name: GetUpcomingBillsSum :one
 SELECT COALESCE(SUM(amount_cents),0)::BIGINT
 FROM obligations
-WHERE user_id = $1 AND due_date >= $2 AND due_date < $3
+WHERE user_id = $1
+  AND paid_at IS NULL
+  AND due_date < $2
 `
 
 type GetUpcomingBillsSumParams struct {
-	UserID    int64
-	DueDate   pgtype.Date
-	DueDate_2 pgtype.Date
+	UserID int64
+	ToDate pgtype.Date
 }
 
 // считаем обязательные расходы пользователя до зарплаты
+// учитываем и просроченные неоплаченные платежи.
 func (q *Queries) GetUpcomingBillsSum(ctx context.Context, arg GetUpcomingBillsSumParams) (int64, error) {
-	row := q.db.QueryRow(ctx, getUpcomingBillsSum, arg.UserID, arg.DueDate, arg.DueDate_2)
+	row := q.db.QueryRow(ctx, getUpcomingBillsSum, arg.UserID, arg.ToDate)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -235,6 +470,54 @@ func (q *Queries) GetUserTotalBalance(ctx context.Context, userID int64) (int64,
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const isLinkedFinancialTransaction = `-- name: IsLinkedFinancialTransaction :one
+SELECT (
+    EXISTS (
+        SELECT 1
+        FROM obligations AS o
+        WHERE o.paid_transaction_id = t.id
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM income_receipts AS ir
+        WHERE ir.transaction_id = t.id
+    )
+)::BOOLEAN AS is_linked
+FROM transactions AS t
+WHERE t.id = $1
+`
+
+// Проверить связь с обязательством или источником дохода.
+func (q *Queries) IsLinkedFinancialTransaction(ctx context.Context, id int64) (bool, error) {
+	row := q.db.QueryRow(ctx, isLinkedFinancialTransaction, id)
+	var is_linked bool
+	err := row.Scan(&is_linked)
+	return is_linked, err
+}
+
+const linkTransactionReversal = `-- name: LinkTransactionReversal :one
+UPDATE transactions AS r
+SET reverses_transaction_id = original.id
+FROM transactions AS original
+WHERE r.id = $1
+  AND original.id = $2
+  AND r.reverses_transaction_id IS NULL
+RETURNING r.id
+`
+
+type LinkTransactionReversalParams struct {
+	ReversalID int64
+	OriginalID int64
+}
+
+// Связать компенсирующую операцию с исходной.
+func (q *Queries) LinkTransactionReversal(ctx context.Context, arg LinkTransactionReversalParams) (int64, error) {
+	row := q.db.QueryRow(ctx, linkTransactionReversal, arg.ReversalID, arg.OriginalID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const listSpendingIntentsUntil = `-- name: ListSpendingIntentsUntil :many
@@ -281,19 +564,57 @@ func (q *Queries) ListSpendingIntentsUntil(ctx context.Context, arg ListSpending
 	return items, nil
 }
 
+const listUnpaidObligations = `-- name: ListUnpaidObligations :many
+SELECT id, user_id, title, amount_cents, due_date, is_recurring, anchor_day, paid_at, paid_transaction_id, category_id
+FROM obligations
+WHERE user_id = $1 AND paid_at IS NULL
+ORDER BY due_date ASC, id ASC
+`
+
+// Получить список неоплаченных обязательств пользователя
+func (q *Queries) ListUnpaidObligations(ctx context.Context, userID int64) ([]Obligation, error) {
+	rows, err := q.db.Query(ctx, listUnpaidObligations, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Obligation
+	for rows.Next() {
+		var i Obligation
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Title,
+			&i.AmountCents,
+			&i.DueDate,
+			&i.IsRecurring,
+			&i.AnchorDay,
+			&i.PaidAt,
+			&i.PaidTransactionID,
+			&i.CategoryID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUpcomingObligations = `-- name: ListUpcomingObligations :many
 SELECT due_date,amount_cents
 FROM obligations
 WHERE user_id = $1
-  AND due_date >= $2
-  AND due_date < $3
+  AND paid_at IS NULL
+  AND due_date < $2
 ORDER BY due_date
 `
 
 type ListUpcomingObligationsParams struct {
-	UserID   int64
-	FromDate pgtype.Date
-	ToDate   pgtype.Date
+	UserID int64
+	ToDate pgtype.Date
 }
 
 type ListUpcomingObligationsRow struct {
@@ -303,8 +624,9 @@ type ListUpcomingObligationsRow struct {
 
 // Получение списка обязательных платежей пользователя
 // за указанный период для расчёта финансового прогноза.
+// Включаем неоплаченные просроченные платежи.
 func (q *Queries) ListUpcomingObligations(ctx context.Context, arg ListUpcomingObligationsParams) ([]ListUpcomingObligationsRow, error) {
-	rows, err := q.db.Query(ctx, listUpcomingObligations, arg.UserID, arg.FromDate, arg.ToDate)
+	rows, err := q.db.Query(ctx, listUpcomingObligations, arg.UserID, arg.ToDate)
 	if err != nil {
 		return nil, err
 	}
@@ -313,6 +635,156 @@ func (q *Queries) ListUpcomingObligations(ctx context.Context, arg ListUpcomingO
 	for rows.Next() {
 		var i ListUpcomingObligationsRow
 		if err := rows.Scan(&i.DueDate, &i.AmountCents); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUserTransactions = `-- name: ListUserTransactions :many
+SELECT t.id,
+       t.type,
+       t.amount_cents,
+       t.category,
+       t.description,
+       t.created_at
+FROM transactions AS t
+JOIN accounts AS a ON t.account_id = a.id
+WHERE a.user_id = $1
+ORDER BY t.created_at DESC, t.id DESC
+LIMIT 20
+`
+
+type ListUserTransactionsRow struct {
+	ID          int64
+	Type        string
+	AmountCents int64
+	Category    string
+	Description pgtype.Text
+	CreatedAt   pgtype.Timestamptz
+}
+
+// Получить историю операций пользователя
+func (q *Queries) ListUserTransactions(ctx context.Context, userID int64) ([]ListUserTransactionsRow, error) {
+	rows, err := q.db.Query(ctx, listUserTransactions, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUserTransactionsRow
+	for rows.Next() {
+		var i ListUserTransactionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Type,
+			&i.AmountCents,
+			&i.Category,
+			&i.Description,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUserTransactionsPage = `-- name: ListUserTransactionsPage :many
+SELECT
+    t.id,
+    t.account_id,
+    t.type,
+    t.amount_cents,
+    t.category, t.description, t.created_at, t.reverses_transaction_id, t.category_id,
+
+    (r.id IS NOT NULL)::BOOLEAN AS is_reversed,
+
+    (
+        EXISTS (
+            SELECT 1
+            FROM obligations AS o
+            WHERE o.paid_transaction_id = t.id
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM income_receipts AS ir
+            WHERE ir.transaction_id = t.id
+        )
+    )::BOOLEAN AS is_linked,
+
+    COALESCE(r.amount_cents, 0)::BIGINT AS reversal_amount_cents,
+    COALESCE(r.type, '')::TEXT AS reversal_type
+
+FROM transactions AS t
+
+JOIN accounts AS a
+    ON t.account_id = a.id
+
+LEFT JOIN transactions AS r
+    ON r.reverses_transaction_id = t.id
+
+WHERE a.user_id = $1
+  AND t.reverses_transaction_id IS NULL
+
+ORDER BY t.created_at DESC, t.id DESC
+
+LIMIT $3::INTEGER
+OFFSET $2::INTEGER
+`
+
+type ListUserTransactionsPageParams struct {
+	UserID     int64
+	PageOffset int32
+	PageSize   int32
+}
+
+type ListUserTransactionsPageRow struct {
+	ID                    int64
+	AccountID             int64
+	Type                  string
+	AmountCents           int64
+	Category              string
+	Description           pgtype.Text
+	CreatedAt             pgtype.Timestamptz
+	ReversesTransactionID pgtype.Int8
+	CategoryID            string
+	IsReversed            bool
+	IsLinked              bool
+	ReversalAmountCents   int64
+	ReversalType          string
+}
+
+func (q *Queries) ListUserTransactionsPage(ctx context.Context, arg ListUserTransactionsPageParams) ([]ListUserTransactionsPageRow, error) {
+	rows, err := q.db.Query(ctx, listUserTransactionsPage, arg.UserID, arg.PageOffset, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUserTransactionsPageRow
+	for rows.Next() {
+		var i ListUserTransactionsPageRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AccountID,
+			&i.Type,
+			&i.AmountCents,
+			&i.Category,
+			&i.Description,
+			&i.CreatedAt,
+			&i.ReversesTransactionID,
+			&i.CategoryID,
+			&i.IsReversed,
+			&i.IsLinked,
+			&i.ReversalAmountCents,
+			&i.ReversalType,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -347,6 +819,118 @@ func (q *Queries) LockAccountForUpdate(ctx context.Context, arg LockAccountForUp
 		&i.IsDefault,
 	)
 	return i, err
+}
+
+const lockObligationForUpdate = `-- name: LockObligationForUpdate :one
+SELECT id, user_id, title, amount_cents, due_date, is_recurring, anchor_day, paid_at, paid_transaction_id, category_id
+FROM obligations
+WHERE id = $1 AND user_id = $2
+FOR UPDATE
+`
+
+type LockObligationForUpdateParams struct {
+	ID     int64
+	UserID int64
+}
+
+// Заблокировать обязательство перед оплатой
+func (q *Queries) LockObligationForUpdate(ctx context.Context, arg LockObligationForUpdateParams) (Obligation, error) {
+	row := q.db.QueryRow(ctx, lockObligationForUpdate, arg.ID, arg.UserID)
+	var i Obligation
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Title,
+		&i.AmountCents,
+		&i.DueDate,
+		&i.IsRecurring,
+		&i.AnchorDay,
+		&i.PaidAt,
+		&i.PaidTransactionID,
+		&i.CategoryID,
+	)
+	return i, err
+}
+
+const lockTransactionForReversal = `-- name: LockTransactionForReversal :one
+SELECT t.id, t.operation_id, t.account_id, t.type, t.amount_cents, t.category, t.description, t.created_at, t.reverses_transaction_id, t.category_id
+FROM transactions AS t
+JOIN accounts AS a ON t.account_id = a.id
+WHERE t.id = $1
+  AND a.user_id = $2
+FOR UPDATE OF t
+`
+
+type LockTransactionForReversalParams struct {
+	TransactionID int64
+	UserID        int64
+}
+
+// Заблокировать исходную операцию перед отменой.
+func (q *Queries) LockTransactionForReversal(ctx context.Context, arg LockTransactionForReversalParams) (Transaction, error) {
+	row := q.db.QueryRow(ctx, lockTransactionForReversal, arg.TransactionID, arg.UserID)
+	var i Transaction
+	err := row.Scan(
+		&i.ID,
+		&i.OperationID,
+		&i.AccountID,
+		&i.Type,
+		&i.AmountCents,
+		&i.Category,
+		&i.Description,
+		&i.CreatedAt,
+		&i.ReversesTransactionID,
+		&i.CategoryID,
+	)
+	return i, err
+}
+
+const markObligationPaid = `-- name: MarkObligationPaid :one
+UPDATE obligations
+SET paid_at = now(),
+    paid_transaction_id = $3
+WHERE id = $1
+  AND user_id = $2
+  AND paid_at IS NULL
+RETURNING id
+`
+
+type MarkObligationPaidParams struct {
+	ID                int64
+	UserID            int64
+	PaidTransactionID pgtype.Int8
+}
+
+// Отметить обязательство оплаченным
+func (q *Queries) MarkObligationPaid(ctx context.Context, arg MarkObligationPaidParams) (int64, error) {
+	row := q.db.QueryRow(ctx, markObligationPaid, arg.ID, arg.UserID, arg.PaidTransactionID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const reopenPaidObligation = `-- name: ReopenPaidObligation :one
+UPDATE obligations
+SET paid_at = NULL,
+    paid_transaction_id = NULL,
+    is_recurring = FALSE,
+    anchor_day = NULL
+WHERE id = $1
+  AND user_id = $2
+  AND paid_at IS NOT NULL
+RETURNING id
+`
+
+type ReopenPaidObligationParams struct {
+	ID     int64
+	UserID int64
+}
+
+func (q *Queries) ReopenPaidObligation(ctx context.Context, arg ReopenPaidObligationParams) (int64, error) {
+	row := q.db.QueryRow(ctx, reopenPaidObligation, arg.ID, arg.UserID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const setHomeLocation = `-- name: SetHomeLocation :exec
@@ -385,4 +969,38 @@ type SetIncomeSettingsParams struct {
 func (q *Queries) SetIncomeSettings(ctx context.Context, arg SetIncomeSettingsParams) error {
 	_, err := q.db.Exec(ctx, setIncomeSettings, arg.ID, arg.NextIncomeDate, arg.NextIncomeCents)
 	return err
+}
+
+const setTransactionCategoryID = `-- name: SetTransactionCategoryID :exec
+UPDATE transactions SET category_id = $1
+WHERE id = $2
+`
+
+type SetTransactionCategoryIDParams struct {
+	CategoryID string
+	ID         int64
+}
+
+func (q *Queries) SetTransactionCategoryID(ctx context.Context, arg SetTransactionCategoryIDParams) error {
+	_, err := q.db.Exec(ctx, setTransactionCategoryID, arg.CategoryID, arg.ID)
+	return err
+}
+
+const updateUnpaidObligationCategory = `-- name: UpdateUnpaidObligationCategory :one
+UPDATE obligations SET category_id = $1
+WHERE id = $2 AND user_id = $3 AND paid_at IS NULL
+RETURNING id
+`
+
+type UpdateUnpaidObligationCategoryParams struct {
+	CategoryID string
+	ID         int64
+	UserID     int64
+}
+
+func (q *Queries) UpdateUnpaidObligationCategory(ctx context.Context, arg UpdateUnpaidObligationCategoryParams) (int64, error) {
+	row := q.db.QueryRow(ctx, updateUnpaidObligationCategory, arg.CategoryID, arg.ID, arg.UserID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }

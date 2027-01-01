@@ -15,7 +15,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// handleIncome handles the command and is also used by the income dialog.
+// Старый диалог отключён. Оставляем функцию для совместимости
+// с income_dialog.go, но больше не записываем устаревшие поля users.
 func handleIncome(
 	ctx context.Context,
 	rdb *redis.Client,
@@ -23,56 +24,19 @@ func handleIncome(
 	telegramID int64,
 	args string,
 ) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	fields := strings.Fields(args)
-	if len(fields) != 2 {
-		return "Выберите «Настроить доход» в главном меню."
-	}
-
-	incomeDate, err := time.Parse(time.DateOnly, fields[0])
-	if err != nil {
-		return "Некорректная дата. Используйте формат ГГГГ-ММ-ДД."
-	}
-
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	if !incomeDate.After(today) {
-		return "Дата дохода должна быть в будущем."
-	}
-
-	incomeRubles, err := strconv.ParseInt(fields[1], 10, 64)
-	const maxIncomeRubles = (1<<63 - 1) / 100
-	if err != nil || incomeRubles <= 0 || incomeRubles > maxIncomeRubles {
-		return "Укажите корректную положительную сумму в рублях."
-	}
-
-	incomeCents := incomeRubles * 100
-	userID, err := queries.GetUserIDByTelegramID(ctx, telegramID)
-	if err != nil {
-		return userLookupError(err)
-	}
-
-	if err := service.SetIncomeSettings(ctx, rdb, queries, userID, incomeDate, incomeCents); err != nil {
-		log.Printf("SetIncomeSettings: %v", err)
-		return "Не удалось сохранить настройки дохода."
-	}
-
-	return fmt.Sprintf(
-		"🦝 Доход настроен!\n\nДата: %s\nСумма: %s\n\nВаш дневной лимит будет пересчитан.",
-		incomeDate.Format("02.01.2006"),
-		formatMoney(incomeCents),
-	)
+	return "Откройте «Мои источники дохода» в главном меню."
 }
 
 // statusData is a snapshot for the Telegram presentation layer.
 // Monetary values are still stored in integer kopecks.
 type statusData struct {
-	BalanceCents int64
-	IncomeCents  int64
-	LimitCents   int64
-	IncomeDate   time.Time
-	DaysLeft     int64
+	ObligationsCents int64
+	BalanceCents     int64
+	IncomeCents      int64
+	LimitCents       int64
+	IncomeDate       time.Time
+	DaysLeft         int64
+	DueCount         int
 }
 
 // loadStatus reuses the existing financial services. The returned string is
@@ -90,21 +54,23 @@ func loadStatus(
 	if err != nil {
 		return statusData{}, userLookupError(err)
 	}
-	incomeDate, incomeCents, err := service.GetIncomeSettings(ctx, queries, userID)
+	loc, err := service.UserLocation(ctx, queries, userID)
+	if err != nil {
+		return statusData{}, "Не удалось получить часовой пояс."
+	}
+	today := incomeToday(loc)
+	income, err := service.GetNextIncome(ctx, queries, userID, today)
 	if errors.Is(err, service.ErrIncomeNotConfigured) {
-		return statusData{}, "Сначала настройте доход.\n\nНажмите «Настроить доход» в главном меню."
+		return statusData{}, "Добавьте источник дохода в разделе «Мои источники дохода»."
+	}
+	if errors.Is(err, service.ErrIncomeDue) {
+		return statusData{}, "Дата ожидаемого дохода наступила или прошла. Подтвердите получение или обновите дату в разделе «Мои источники дохода»."
 	}
 	if err != nil {
-		log.Printf("GetIncomeSettings: %v", err)
-		return statusData{}, "Не удалось получить настройки дохода."
+		log.Printf("GetNextIncome: %v", err)
+		return statusData{}, "Не удалось получить ожидаемый доход."
 	}
-
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	// PostgreSQL DATE represents a calendar date, not a local clock time.
-	incomeDate = time.Date(incomeDate.Year(), incomeDate.Month(), incomeDate.Day(), 0, 0, 0, 0, time.UTC)
-	if !incomeDate.After(today) {
-		return statusData{}, "Дата ожидаемого дохода наступила или уже прошла.\nОбновите настройки дохода."
-	}
+	incomeDate, incomeCents := income.Date, income.AmountCents
 
 	limit, err := service.GetUserStatus(ctx, rdb, queries, userID, today, incomeDate)
 	if err != nil {
@@ -117,12 +83,28 @@ func loadStatus(
 		return statusData{}, "Не удалось получить баланс."
 	}
 
+	items, err := queries.ListUnpaidObligations(ctx, userID)
+	if err != nil {
+		log.Printf("ListUnpaidObligations: %v", err)
+		return statusData{}, "Не удалось получить обязательные платежи."
+	}
+
+	obligations, err := service.SumProjectedObligations(
+		items, today, incomeDate,
+	)
+	if err != nil {
+		log.Printf("SumProjectedObligations: %v", err)
+		return statusData{}, "Не удалось рассчитать обязательные платежи."
+	}
+
 	return statusData{
-		BalanceCents: balance,
-		IncomeCents:  incomeCents,
-		LimitCents:   limit,
-		IncomeDate:   incomeDate,
-		DaysLeft:     (incomeDate.Unix() - today.Unix()) / 86400,
+		ObligationsCents: obligations,
+		BalanceCents:     balance,
+		IncomeCents:      incomeCents,
+		LimitCents:       limit,
+		IncomeDate:       incomeDate,
+		DaysLeft:         (incomeDate.Unix() - today.Unix()) / 86400,
+		DueCount:         income.DueCount,
 	}, ""
 }
 
@@ -142,7 +124,7 @@ func handleStatus(
 
 // statusText is also used when the image cannot be sent.
 func statusText(data statusData) string {
-	return fmt.Sprintf(
+	text := fmt.Sprintf(
 		"FINTECH RADAR\n\nБезопасно потратить сегодня: %s\n\n"+
 			"Текущий баланс: %s\nОжидаемый доход: %s\n"+
 			"Дата дохода: %s\nДо дохода: %s",
@@ -152,6 +134,17 @@ func statusText(data statusData) string {
 		data.IncomeDate.Format("02.01.2006"),
 		formatDays(data.DaysLeft),
 	)
+	text += "\nОбязательные платежи до дохода: " +
+		formatMoney(data.ObligationsCents)
+
+	if data.DueCount > 0 {
+		text += "\n\n" + incomeDueWarning(data.DueCount)
+	}
+	return text
+}
+
+func incomeDueWarning(count int) string {
+	return fmt.Sprintf("⚠️ Поступлений с наступившей датой без подтверждения: %d. Проверьте раздел доходов.", count)
 }
 
 func userLookupError(err error) string {

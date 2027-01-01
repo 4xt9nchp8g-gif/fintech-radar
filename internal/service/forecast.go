@@ -22,12 +22,9 @@ func GetForecast(
 	if err != nil {
 		return nil, fmt.Errorf("получить баланс: %w", err)
 	}
+
 	params := storage.ListUpcomingObligationsParams{
 		UserID: userID,
-		FromDate: pgtype.Date{
-			Time:  today,
-			Valid: true,
-		},
 		ToDate: pgtype.Date{
 			Time:  today.AddDate(0, 0, 30),
 			Valid: true,
@@ -35,16 +32,25 @@ func GetForecast(
 	}
 	rows, err := queries.ListUpcomingObligations(ctx, params)
 	if err != nil {
-		return nil, fmt.Errorf("Получение списка обязательных платежей пользователя за указанный период: %w ", err)
+		return nil, fmt.Errorf("получить список обязательных платежей: %w", err)
 	}
+
 	obligations := make([]domain.Obligation, 0, len(rows))
 	for _, row := range rows {
-		obligation := domain.Obligation{
-			DueDate:     row.DueDate.Time,
-			AmountCents: row.AmountCents,
+		dueDate := row.DueDate.Time
+
+		// В прогнозе просроченный долг считаем подлежащим оплате сегодня.
+		// Исходную дату в PostgreSQL не меняем.
+		if dueDate.Before(today) {
+			dueDate = today
 		}
-		obligations = append(obligations, obligation)
+
+		obligations = append(obligations, domain.Obligation{
+			DueDate:     dueDate,
+			AmountCents: row.AmountCents,
+		})
 	}
+
 	result := domain.PredictCashGap(today, balance, obligations, salaryDate, salaryAmount)
 	return result, nil
 }

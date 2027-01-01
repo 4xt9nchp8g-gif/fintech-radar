@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fintech-radar/internal/service"
 	"fintech-radar/internal/storage"
 	"log"
@@ -25,41 +26,38 @@ type CreateObligationRequest struct {
 	DueDate     string `json:"due_date"`
 }
 
-// NewFinanceHandler создаёт финансовый обработчик
-// с уже инициализированными зависимостями PostgreSQL и Redis.
-func NewFinanceHandler(
-	rdb *redis.Client,
-	queries *storage.Queries,
-) *FinanceHandler {
-	return &FinanceHandler{
-		rdb:     rdb,
-		queries: queries,
-	}
+func NewFinanceHandler(rdb *redis.Client, queries *storage.Queries) *FinanceHandler {
+	return &FinanceHandler{rdb: rdb, queries: queries}
 }
 
-// GetSafeToSpend обрабатывает GET /api/v1/safe-to-spend.
-// Проверяет параметры запроса, получает дневной лимит
-// через сервисный слой и возвращает результат в JSON.
-func (h *FinanceHandler) GetSafeToSpend(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	val := r.URL.Query().Get("user_id")
-	userID, err := strconv.ParseInt(val, 10, 64)
+// GetSafeToSpend defaults to the saved next income. A supplied salary_date
+// remains a supported hypothetical calculation for existing API clients.
+func (h *FinanceHandler) GetSafeToSpend(w http.ResponseWriter, r *http.Request) {
+	userID, err := strconv.ParseInt(r.URL.Query().Get("user_id"), 10, 64)
 	if err != nil || userID <= 0 {
 		http.Error(w, "Invalid user ID", http.StatusBadRequest)
 		return
 	}
-	value := r.URL.Query().Get("salary_date")
-	salaryDate, err := time.Parse("2006-01-02", value)
-	if err != nil {
-		http.Error(w, "Invalid salary date", http.StatusBadRequest)
-		return
-	}
 	today := time.Now().UTC().Truncate(24 * time.Hour)
-	if !salaryDate.After(today) {
-		http.Error(w, "Salary date must be in the future", http.StatusBadRequest)
-		return
+	var salaryDate time.Time
+	if value := r.URL.Query().Get("salary_date"); value != "" {
+		salaryDate, err = time.Parse(time.DateOnly, value)
+		if err != nil || !salaryDate.After(today) {
+			http.Error(w, "Salary date must be in the future", http.StatusBadRequest)
+			return
+		}
+	} else {
+		income, err := service.GetNextIncome(r.Context(), h.queries, userID, today)
+		if errors.Is(err, service.ErrIncomeNotConfigured) || errors.Is(err, service.ErrIncomeDue) {
+			http.Error(w, "Configure or confirm expected income", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			log.Printf("GetNextIncome: %v", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		salaryDate = income.Date
 	}
 	limit, err := service.GetUserStatus(r.Context(), h.rdb, h.queries, userID, today, salaryDate)
 	if err != nil {
@@ -68,22 +66,12 @@ func (h *FinanceHandler) GetSafeToSpend(
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	data := map[string]int64{
-		"daily_limit_cents": limit,
-	}
-	if err := json.NewEncoder(w).Encode(data); err != nil {
+	if err := json.NewEncoder(w).Encode(map[string]int64{"daily_limit_cents": limit}); err != nil {
 		log.Printf("Encode response: %v", err)
-		return
 	}
 }
 
-// CreateObligation обрабатывает POST /api/v1/obligations.
-// Принимает JSON, валидирует данные, вызывает сервис
-// создания обязательного платежа и возвращает его ID.
-func (h *FinanceHandler) CreateObligation(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
+func (h *FinanceHandler) CreateObligation(w http.ResponseWriter, r *http.Request) {
 	var req CreateObligationRequest
 	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
@@ -103,7 +91,7 @@ func (h *FinanceHandler) CreateObligation(
 		http.Error(w, "Invalid AmountCents", http.StatusBadRequest)
 		return
 	}
-	dueDate, err := time.Parse("2006-01-02", req.DueDate)
+	dueDate, err := time.Parse(time.DateOnly, req.DueDate)
 	if err != nil {
 		http.Error(w, "Invalid dueDate", http.StatusBadRequest)
 		return
@@ -113,15 +101,7 @@ func (h *FinanceHandler) CreateObligation(
 		http.Error(w, "Invalid Date", http.StatusBadRequest)
 		return
 	}
-	id, err := service.CreateObligation(
-		r.Context(),
-		h.rdb,
-		h.queries,
-		req.UserID,
-		str,
-		req.AmountCents,
-		dueDate,
-	)
+	id, err := service.CreateObligation(r.Context(), h.rdb, h.queries, req.UserID, str, req.AmountCents, dueDate)
 	if err != nil {
 		log.Printf("CreateObligation: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -129,42 +109,43 @@ func (h *FinanceHandler) CreateObligation(
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	data := make(map[string]int64)
-	data["id"] = id
-	err = json.NewEncoder(w).Encode(data)
-	if err != nil {
+	if err := json.NewEncoder(w).Encode(map[string]int64{"id": id}); err != nil {
 		log.Printf("Encode response: %v", err)
-		return
 	}
 }
 
-// GetForecast обрабатывает запрос на получение
-// финансового прогноза пользователя на 30 дней.
-func (h *FinanceHandler) GetForecast(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	val := r.URL.Query().Get("user_id")
-	userID, err := strconv.ParseInt(val, 10, 64)
+// GetForecast defaults to saved sources. The old explicit salary parameters
+// still work together for hypothetical forecasts.
+func (h *FinanceHandler) GetForecast(w http.ResponseWriter, r *http.Request) {
+	val := r.URL.Query()
+	userID, err := strconv.ParseInt(val.Get("user_id"), 10, 64)
 	if err != nil || userID <= 0 {
 		http.Error(w, "Invalid user ID", http.StatusBadRequest)
 		return
 	}
-	value := r.URL.Query().Get("salary_date")
-	salaryDate, err := time.Parse("2006-01-02", value)
-	if err != nil {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	dateText, amountText := val.Get("salary_date"), val.Get("income_cents")
+	w.Header().Set("Content-Type", "application/json")
+	if dateText == "" && amountText == "" {
+		res, err := service.GetForecastFromSources(r.Context(), h.queries, userID, today)
+		if err != nil {
+			log.Printf("GetForecastFromSources: %v", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(res); err != nil {
+			log.Printf("Encode response: %v", err)
+		}
+		return
+	}
+	salaryDate, err := time.Parse(time.DateOnly, dateText)
+	if err != nil || !salaryDate.After(today) {
 		http.Error(w, "Invalid salary date", http.StatusBadRequest)
 		return
 	}
-	valik := r.URL.Query().Get("income_cents")
-	incomeCents, err := strconv.ParseInt(valik, 10, 64)
+	incomeCents, err := strconv.ParseInt(amountText, 10, 64)
 	if err != nil || incomeCents <= 0 {
 		http.Error(w, "Invalid Income cents", http.StatusBadRequest)
-		return
-	}
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	if !salaryDate.After(today) {
-		http.Error(w, "Salary date must be in the future", http.StatusBadRequest)
 		return
 	}
 	res, err := service.GetForecast(r.Context(), h.queries, userID, today, salaryDate, incomeCents)
@@ -173,7 +154,6 @@ func (h *FinanceHandler) GetForecast(
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(res); err != nil {
 		log.Printf("Encode response: %v", err)
 	}

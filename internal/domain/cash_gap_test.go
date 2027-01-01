@@ -38,3 +38,55 @@ func TestPredictCashGapZeroBalance(t *testing.T) {
 		t.Fatal("ожидали нулевой остаток в первый день и отсутствие разрыва")
 	}
 }
+
+func TestPredictCashGapWithMultipleIncomes(t *testing.T) {
+	start := time.Date(
+		2027, time.January, 1,
+		0, 0, 0, 0, time.UTC,
+	)
+
+	incomes := []ExpectedPayment{
+		{
+			Date:        start.AddDate(0, 0, 1),
+			AmountCents: 500000,
+		},
+		{
+			Date:        start.AddDate(0, 0, 1),
+			AmountCents: 300000,
+		},
+		{
+			Date:        start.AddDate(0, 0, 3),
+			AmountCents: 1000000,
+		},
+	}
+
+	obligations := []Obligation{
+		{
+			DueDate:     start.AddDate(0, 0, 2),
+			AmountCents: 400000,
+		},
+	}
+
+	got := PredictCashGapWithIncomes(
+		start,
+		200000,
+		obligations,
+		incomes,
+	)
+
+	if got.Days[1].BalanceCents != 1000000 {
+		t.Fatal("неверная сумма доходов за один день")
+	}
+
+	if got.Days[2].BalanceCents != 600000 {
+		t.Fatal("неверный баланс после расхода")
+	}
+
+	if got.Days[3].BalanceCents != 1600000 {
+		t.Fatal("неверный баланс после следующего дохода")
+	}
+
+	if !got.FirstGapDate.IsZero() {
+		t.Fatal("кассового разрыва быть не должно")
+	}
+}

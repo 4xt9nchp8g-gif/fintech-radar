@@ -10,7 +10,6 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
-	"log"
 	"sync"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -30,6 +29,48 @@ var statusRegularTTF []byte
 
 //go:embed assets/Inter-Bold.ttf
 var statusBoldTTF []byte
+
+//go:embed assets/premium_status_background.png
+var premiumStatusBackgroundPNG []byte
+
+//go:embed assets/Merriweather-Bold.ttf
+var premiumStatusSerifTTF []byte
+
+//go:embed assets/Merriweather-BoldItalic.ttf
+var premiumStatusItalicTTF []byte
+
+type premiumStatusAssets struct {
+	background image.Image
+	serif      *opentype.Font
+	italic     *opentype.Font
+}
+
+var (
+	premiumAssets     premiumStatusAssets
+	premiumAssetsErr  error
+	premiumAssetsOnce sync.Once
+)
+
+func getPremiumStatusAssets() (premiumStatusAssets, error) {
+	premiumAssetsOnce.Do(func() {
+		premiumAssets.background, premiumAssetsErr =
+			png.Decode(bytes.NewReader(premiumStatusBackgroundPNG))
+		if premiumAssetsErr != nil {
+			return
+		}
+
+		premiumAssets.serif, premiumAssetsErr =
+			opentype.Parse(premiumStatusSerifTTF)
+		if premiumAssetsErr != nil {
+			return
+		}
+
+		premiumAssets.italic, premiumAssetsErr =
+			opentype.Parse(premiumStatusItalicTTF)
+	})
+
+	return premiumAssets, premiumAssetsErr
+}
 
 type statusAssets struct {
 	background image.Image
@@ -65,50 +106,77 @@ func renderStatusCard(data statusData) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load card assets: %w", err)
 	}
-	bounds := assets.background.Bounds()
+
+	premium, err := getPremiumStatusAssets()
+	if err != nil {
+		return nil, fmt.Errorf("load premium assets: %w", err)
+	}
+
+	bounds := premium.background.Bounds()
 	canvas := image.NewRGBA(bounds)
-	draw.Draw(canvas, bounds, assets.background, bounds.Min, draw.Src)
+	draw.Draw(canvas, bounds, premium.background, bounds.Min, draw.Src)
 
-	mint := color.RGBA{R: 227, G: 237, B: 211, A: 255}
-	white := color.RGBA{R: 242, G: 244, B: 235, A: 255}
-	muted := color.RGBA{R: 203, G: 220, B: 205, A: 255}
+	cream := color.RGBA{R: 246, G: 232, B: 198, A: 255}
+	gold := color.RGBA{R: 244, G: 204, B: 127, A: 255}
+	mint := color.RGBA{R: 176, G: 239, B: 170, A: 255}
+	muted := color.RGBA{R: 202, G: 178, B: 133, A: 255}
+	coral := color.RGBA{R: 246, G: 143, B: 137, A: 255}
 
-	// All positions refer to the supplied 1122 x 1402 background.
+	limitInk := mint
+	if data.LimitCents <= 0 {
+		limitInk = coral
+	}
+
 	type line struct {
 		text                 string
 		x, y, size, maxWidth int
-		right, bold          bool
+		face                 *opentype.Font
 		ink                  color.Color
 	}
+
+	incomeDateText := data.IncomeDate.Format("02.01.2006") +
+		" · через " + formatDays(data.DaysLeft)
+
 	lines := []line{
-		{"FINTECH RADAR", 58, 110, 45, 535, false, true, white},
-		{"Безопасно", 54, 300, 65, 570, false, true, white},
-		{"потратить сегодня", 54, 373, 55, 570, false, true, white},
-		{formatMoney(data.LimitCents), 52, 598, 155, 565, false, true, mint},
-		{"Текущий баланс", 62, 1024, 45, 550, false, false, muted},
-		{formatMoney(data.BalanceCents), 1058, 1024, 51, 425, true, true, white},
-		{"Ожидаемый доход", 62, 1108, 45, 550, false, false, muted},
-		{formatMoney(data.IncomeCents), 1058, 1108, 51, 425, true, true, white},
-		{"Дата дохода", 62, 1192, 45, 550, false, false, muted},
-		{data.IncomeDate.Format("02.01.2006"), 1058, 1192, 50, 425, true, true, white},
-		{"До дохода", 62, 1276, 45, 550, false, false, muted},
-		{formatDays(data.DaysLeft), 1058, 1276, 50, 425, true, true, white},
+		{"FINTECH RADAR", 130, 147, 38, 600, assets.regular, muted},
+		{"Ваш бюджет", 120, 250, 84, 650, premium.italic, cream},
+
+		{"Доступно сегодня", 82, 375, 46, 540, assets.regular, cream},
+		{formatMoney(data.LimitCents), 78, 482, 108, 550, premium.serif, limitInk},
+
+		{"Текущий баланс", 82, 595, 37, 365, assets.regular, cream},
+		{formatMoney(data.BalanceCents), 78, 674, 72, 360, premium.serif, cream},
+
+		{"Ближайший доход", 258, 905, 38, 725, assets.regular, cream},
+		{formatMoney(data.IncomeCents), 255, 982, 72, 730, premium.serif, mint},
+		{incomeDateText, 258, 1033, 34, 730, assets.regular, cream},
+
+		{"Обязательные платежи до дохода", 258, 1158, 37, 730, assets.regular, cream},
+		{formatMoney(data.ObligationsCents), 255, 1242, 78, 730, premium.serif, gold},
 	}
 
 	for _, l := range lines {
-		f := assets.regular
-		if l.bold {
-			f = assets.bold
-		}
-		if err := drawStatusLine(canvas, f, l.text, l.x, l.y, l.size, l.maxWidth, l.right, l.ink); err != nil {
+		if err := drawStatusLine(
+			canvas,
+			l.face,
+			l.text,
+			l.x,
+			l.y,
+			l.size,
+			l.maxWidth,
+			false,
+			l.ink,
+		); err != nil {
 			return nil, err
 		}
 	}
 
 	var buf bytes.Buffer
+
 	if err := png.Encode(&buf, canvas); err != nil {
 		return nil, fmt.Errorf("encode status card: %w", err)
 	}
+
 	return buf.Bytes(), nil
 }
 
@@ -159,29 +227,5 @@ func sendStatusCard(
 	queries *storage.Queries,
 	telegramID, chatID int64,
 ) {
-	data, message := loadStatus(ctx, rdb, queries, telegramID)
-	if message == "" {
-		pngBytes, err := renderStatusCard(data)
-		if err == nil {
-			photo := tgbotapi.NewPhoto(chatID, tgbotapi.FileBytes{
-				Name:  "fintech-status.png",
-				Bytes: pngBytes,
-			})
-			photo.ReplyMarkup = mainKeyboard()
-			if _, err := bot.Send(photo); err == nil {
-				return
-			} else {
-				// Do not log request errors that might contain the bot token.
-				log.Println("Не удалось отправить карточку статуса")
-			}
-		} else {
-			log.Printf("renderStatusCard: %v", err)
-		}
-		message = statusText(data)
-	}
-	msg := tgbotapi.NewMessage(chatID, message)
-	msg.ReplyMarkup = mainKeyboard()
-	if _, err := bot.Send(msg); err != nil {
-		log.Println("Не удалось отправить финансовый статус")
-	}
+	sendAdaptiveStatus(ctx, bot, queries, telegramID, chatID)
 }
