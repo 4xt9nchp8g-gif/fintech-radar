@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"fintech-radar/internal/userclock"
 	"strconv"
 	"time"
 
@@ -14,120 +15,76 @@ var russianMonths = []string{
 	"Октябрь", "Ноябрь", "Декабрь",
 }
 
-// incomeToday возвращает начало текущего дня в UTC.
-func incomeToday() time.Time {
-	return time.Now().UTC().Truncate(24 * time.Hour)
+// incomeToday returns the user's civil date, represented as a SQL DATE.
+func incomeToday(zones ...*time.Location) time.Time {
+	var loc *time.Location
+	if len(zones) > 0 {
+		loc = zones[0]
+	}
+	return userclock.Date(time.Now(), loc)
 }
 
 // incomeMonth возвращает первый день указанного месяца.
 func incomeMonth(date time.Time) time.Time {
-	return time.Date(
-		date.Year(),
-		date.Month(),
-		1, 0, 0, 0, 0,
-		time.UTC,
-	)
+	return time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
-// calendarKeyboard формирует интерактивный календарь.
+// Старый календарь дохода сохраняет прежний интерфейс и правила.
 func calendarKeyboard(month time.Time) tgbotapi.InlineKeyboardMarkup {
+	return calendarKeyboardFor(month, "income", false)
+}
+
+// Общий календарь используется доходом и обязательствами.
+// prefix определяет обработчик callback; allowToday разрешает текущий день.
+func calendarKeyboardFor(
+	month time.Time,
+	prefix string,
+	allowToday bool,
+	dates ...time.Time,
+) tgbotapi.InlineKeyboardMarkup {
 	month = incomeMonth(month)
 	today := incomeToday()
-
-	monthTitle := russianMonths[int(month.Month())-1] +
-		" " + strconv.Itoa(month.Year())
-
+	if len(dates) > 0 {
+		today = dates[0]
+	}
+	noop := prefix + ":noop"
+	monthTitle := russianMonths[int(month.Month())-1] + " " + strconv.Itoa(month.Year())
 	previousMonth := month.AddDate(0, -1, 0)
 	nextMonth := month.AddDate(0, 1, 0)
-
-	previousData := "income:month:" +
-		previousMonth.Format("2006-01")
-
-	// Не позволяем переключаться на прошедшие месяцы.
+	previousData := prefix + ":month:" + previousMonth.Format("2006-01")
 	if previousMonth.Before(incomeMonth(today)) {
-		previousData = "income:noop"
+		previousData = noop
 	}
 
 	rows := [][]tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(
-				"‹",
-				previousData,
-			),
-			tgbotapi.NewInlineKeyboardButtonData(
-				monthTitle,
-				"income:noop",
-			),
-			tgbotapi.NewInlineKeyboardButtonData(
-				"›",
-				"income:month:"+nextMonth.Format("2006-01"),
-			),
+			tgbotapi.NewInlineKeyboardButtonData("‹", previousData),
+			tgbotapi.NewInlineKeyboardButtonData(monthTitle, noop),
+			tgbotapi.NewInlineKeyboardButtonData("›", prefix+":month:"+nextMonth.Format("2006-01")),
 		),
 	}
-
-	// Заголовки дней недели.
-	weekdays := []string{
-		"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс",
-	}
-
 	var weekdayRow []tgbotapi.InlineKeyboardButton
-
-	for _, day := range weekdays {
-		weekdayRow = append(
-			weekdayRow,
-			tgbotapi.NewInlineKeyboardButtonData(
-				day, "income:noop",
-			),
-		)
+	for _, day := range []string{"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"} {
+		weekdayRow = append(weekdayRow, tgbotapi.NewInlineKeyboardButtonData(day, noop))
 	}
-
 	rows = append(rows, weekdayRow)
 
-	// Количество дней в выбранном месяце.
 	daysInMonth := month.AddDate(0, 1, -1).Day()
-
-	// Смещение для начала недели с понедельника.
 	offset := (int(month.Weekday()) + 6) % 7
-
 	var row []tgbotapi.InlineKeyboardButton
-
 	for i := 0; i < offset; i++ {
-		row = append(
-			row,
-			tgbotapi.NewInlineKeyboardButtonData(
-				"·", "income:noop",
-			),
-		)
+		row = append(row, tgbotapi.NewInlineKeyboardButtonData("·", noop))
 	}
 
 	for day := 1; day <= daysInMonth; day++ {
-		date := time.Date(
-			month.Year(),
-			month.Month(),
-			day,
-			0, 0, 0, 0,
-			time.UTC,
-		)
-
+		date := time.Date(month.Year(), month.Month(), day, 0, 0, 0, 0, time.UTC)
 		label := strconv.Itoa(day)
-
-		callback := "income:date:" +
-			date.Format(time.DateOnly)
-
-		// Прошедшие даты и сегодняшний день недоступны.
-		if !date.After(today) {
+		callback := prefix + ":date:" + date.Format(time.DateOnly)
+		if date.Before(today) || (!allowToday && date.Equal(today)) {
 			label = "·"
-			callback = "income:noop"
+			callback = noop
 		}
-
-		row = append(
-			row,
-			tgbotapi.NewInlineKeyboardButtonData(
-				label,
-				callback,
-			),
-		)
-
+		row = append(row, tgbotapi.NewInlineKeyboardButtonData(label, callback))
 		if len(row) == 7 {
 			rows = append(rows, row)
 			row = nil
@@ -136,26 +93,12 @@ func calendarKeyboard(month time.Time) tgbotapi.InlineKeyboardMarkup {
 
 	if len(row) > 0 {
 		for len(row) < 7 {
-			row = append(
-				row,
-				tgbotapi.NewInlineKeyboardButtonData(
-					"·", "income:noop",
-				),
-			)
+			row = append(row, tgbotapi.NewInlineKeyboardButtonData("·", noop))
 		}
-
 		rows = append(rows, row)
 	}
-
-	rows = append(
-		rows,
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(
-				"❌ Отмена",
-				"income:cancel",
-			),
-		),
-	)
-
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", prefix+":cancel"),
+	))
 	return tgbotapi.NewInlineKeyboardMarkup(rows...)
 }

@@ -17,12 +17,39 @@ type Account struct {
 	IsDefault    bool
 }
 
+type IncomeReceipt struct {
+	ID            int64
+	SourceID      int64
+	ScheduledDate pgtype.Date
+	TransactionID int64
+	ReceivedAt    pgtype.Timestamptz
+	ReversedAt    pgtype.Timestamptz
+}
+
+type IncomeSource struct {
+	ID             int64
+	UserID         int64
+	Title          string
+	AmountCents    int64
+	NextIncomeDate pgtype.Date
+	Frequency      string
+	AnchorDay      pgtype.Int2
+	IsActive       bool
+	CreatedAt      pgtype.Timestamptz
+	CategoryID     string
+}
+
 type Obligation struct {
-	ID          int64
-	UserID      int64
-	Title       string
-	AmountCents int64
-	DueDate     pgtype.Date
+	ID                int64
+	UserID            int64
+	Title             string
+	AmountCents       int64
+	DueDate           pgtype.Date
+	IsRecurring       bool
+	AnchorDay         pgtype.Int2
+	PaidAt            pgtype.Timestamptz
+	PaidTransactionID pgtype.Int8
+	CategoryID        string
 }
 
 type SpendingIntent struct {
@@ -31,6 +58,19 @@ type SpendingIntent struct {
 	Category    string
 	AmountCents int64
 	PlannedDate pgtype.Date
+}
+
+type Transaction struct {
+	ID                    int64
+	OperationID           pgtype.UUID
+	AccountID             int64
+	Type                  string
+	AmountCents           int64
+	Category              string
+	Description           pgtype.Text
+	CreatedAt             pgtype.Timestamptz
+	ReversesTransactionID pgtype.Int8
+	CategoryID            string
 }
 
 type User struct {

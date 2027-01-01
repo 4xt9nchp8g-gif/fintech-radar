@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fintech-radar/internal/handler"
 	"fintech-radar/internal/storage"
 	"fintech-radar/internal/telegram"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -61,22 +64,40 @@ func main() {
 	// Запуск Telegram-бота в отдельной горутине.
 	botToken := os.Getenv("BOT_TOKEN")
 
-	botCtx, stopBot := context.WithCancel(context.Background())
+	botCtx, stopBot := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopBot()
 
+	botDone := make(chan struct{})
 	if botToken != "" {
 		go func() {
+			defer close(botDone)
 			if err := telegram.Run(botCtx, botToken, pool, rdb); err != nil {
 				fmt.Println("Ошибка Telegram-бота:", err)
 			}
 		}()
 	} else {
 		fmt.Println("BOT_TOKEN не задан, Telegram-бот отключён")
+		close(botDone)
 	}
 	// Запуск HTTP-сервера
 	fmt.Println("HTTP-сервер запущен на 127.0.0.1:8081")
 
-	if err := http.ListenAndServe("127.0.0.1:8081", router); err != nil {
-		fmt.Println("Ошибка HTTP-сервера:", err)
+	server := &http.Server{Addr: "127.0.0.1:8081", Handler: router, ReadHeaderTimeout: 5 * time.Second}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.ListenAndServe() }()
+	select {
+	case <-botCtx.Done():
+	case err := <-serverDone:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Println("Ошибка HTTP-сервера:", err)
+		}
 	}
+	stopBot()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		fmt.Println("Ошибка остановки HTTP:", err)
+		_ = server.Close()
+	}
+	<-botDone
 }

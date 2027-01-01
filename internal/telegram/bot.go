@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fintech-radar/internal/notification"
 	"fintech-radar/internal/service"
 	"fintech-radar/internal/storage"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -50,8 +52,50 @@ func Run(
 	queries := storage.New(pool)
 
 	geo := newLocationFlow()
-	income := newIncomeFlow()
+	income := newIncomeSourcesFlow()
 	search := newSearchFlow()
+	money := newMoneyFlow()
+	obligations := newObligationFlow()
+	guide := newGuideFlow()
+	history := newHistoryFlow()
+	notices := newNotificationFlow(pool)
+	zones := &timezoneFlow{store: notices.store, sessions: make(map[int64]timezoneSession)}
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		notification.Run(workerCtx, notices.store, func(ctx context.Context, r notification.Reminder) error {
+			return sendScheduleReminder(ctx, bot, r)
+		})
+	}()
+	defer func() { stopWorker(); <-workerDone }()
+	alreadyOpen := func(id int64, r notification.Reminder) bool {
+		now := time.Now()
+		if r.Kind == "income" {
+			s, ok := income.sessions[id]
+			return ok && s.step == "confirmReceive" && s.messageID != 0 && now.Before(s.expiresAt) &&
+				s.selectedID == r.ObjectID && s.userID == r.UserID &&
+				s.snapshot.NextIncomeDate.Time.Format(time.DateOnly) == r.Date.Format(time.DateOnly) &&
+				s.snapshot.AmountCents == r.Amount && s.snapshot.Title == r.Title && s.snapshot.CategoryID == r.CategoryID
+		}
+		// Each obligation ID represents a specific occurrence.
+		s, ok := obligations.sessions[id]
+		return ok && s.step == "pay" && s.messageID != 0 && now.Before(s.expiresAt) &&
+			s.selectedID == r.ObjectID && s.userID == r.UserID &&
+			s.amount == r.Amount && s.dueDate.Format(time.DateOnly) == r.Date.Format(time.DateOnly) &&
+			s.title == r.Title && s.categoryID == r.CategoryID
+	}
+	closeDialogs := func(id int64) {
+		zones.clear(bot, id)
+		clearPremiumNavigation(bot, id)
+		money.clear(bot, id)
+		income.clear(bot, id)
+		obligations.clear(bot, id)
+		history.clear(bot, id)
+		guide.clear(bot, id)
+		delete(search.sessions, id)
+		delete(geo.pending, id)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -71,30 +115,108 @@ func Run(
 		}
 
 		for _, update := range updates {
+			if ctx.Err() != nil {
+				return nil
+			}
 			config.Offset = update.UpdateID + 1
 
-			// Обрабатываем кнопки внутри сообщений.
+			// All inline menu selections pass through the same command dispatcher.
+			var message *tgbotapi.Message
+			inlineNavigation := false
 			if update.CallbackQuery != nil {
 				query := update.CallbackQuery
-
-				if strings.HasPrefix(query.Data, "income:") {
-					income.handleCallback(bot, query)
-				} else {
-					bot.Request(
-						tgbotapi.NewCallback(query.ID, ""),
-					)
+				if strings.HasPrefix(query.Data, "tz:") {
+					zones.callback(ctx, bot, query, closeDialogs, notices)
+					continue
 				}
+				if strings.HasPrefix(query.Data, "push:") {
+					notices.handleCallback(ctx, bot, pool, rdb, queries, query, closeDialogs, alreadyOpen)
+					continue
+				}
+				if strings.HasPrefix(query.Data, "nav:") {
+					message = acceptPremiumNavigation(bot, query)
+					if message == nil {
+						if privateNavQuery(query) {
+							sendMenuRecovery(bot, query.From.ID, "Это меню уже неактуально. Откройте главное меню.")
+						}
+						continue
+					}
+					notices.clear(bot, message.From.ID)
+					inlineNavigation = true
+				} else {
 
-				continue
+					if strings.HasPrefix(query.Data, "receipt:") {
+
+						if query.From == nil ||
+							query.Message == nil ||
+							query.Message.Chat == nil ||
+							query.Message.Chat.Type != "private" {
+
+							_, _ = bot.Request(
+								tgbotapi.NewCallback(query.ID, "Недоступно."),
+							)
+							continue
+						}
+
+						id := query.From.ID
+						chatID := query.Message.Chat.ID
+
+						if query.Data != "receipt:history" &&
+							query.Data != "receipt:menu" {
+
+							_, _ = bot.Request(
+								tgbotapi.NewCallback(query.ID, ""),
+							)
+							continue
+						}
+
+						_, _ = bot.Request(
+							tgbotapi.NewCallback(query.ID, ""),
+						)
+
+						notices.clear(bot, id)
+						clearPremiumNavigation(bot, chatID)
+						money.clear(bot, id)
+						income.clear(bot, id)
+						obligations.clear(bot, id)
+						history.clear(bot, id)
+						guide.clear(bot, id)
+
+						delete(search.sessions, id)
+						delete(geo.pending, id)
+
+						if query.Data == "receipt:history" {
+							history.start(
+								ctx, bot, queries, id, chatID,
+							)
+						} else {
+							sendPremiumMenu(bot, chatID, "main")
+						}
+
+					} else if strings.HasPrefix(query.Data, "guide:") {
+						guide.handleCallback(bot, query)
+					} else if strings.HasPrefix(query.Data, "inc:") {
+						income.handleCallback(ctx, bot, pool, rdb, queries, query)
+					} else if strings.HasPrefix(query.Data, "income:") {
+						bot.Request(tgbotapi.NewCallback(query.ID, "Откройте «Мои источники дохода» заново."))
+					} else if strings.HasPrefix(query.Data, "hist:") {
+						history.handleCallback(ctx, bot, pool, rdb, queries, query)
+					} else if strings.HasPrefix(query.Data, "txn:") {
+						money.handleCallback(ctx, bot, pool, rdb, queries, query)
+					} else if strings.HasPrefix(query.Data, "obl:") {
+						obligations.handleCallback(ctx, bot, pool, rdb, queries, query)
+					} else {
+						bot.Request(
+							tgbotapi.NewCallback(query.ID, ""),
+						)
+					}
+
+					continue
+				}
+			} else {
+				message = update.Message
 			}
-
-			if update.Message == nil {
-				continue
-			}
-
-			message := update.Message
-
-			if message.Chat.Type != "private" {
+			if message == nil || message.Chat == nil || message.Chat.Type != "private" {
 				continue
 			}
 
@@ -105,6 +227,116 @@ func Run(
 			telegramID := message.From.ID
 			chatID := message.Chat.ID
 			command := menuCommand(message)
+			// Telegram doesn't send a zero-length text message, but it does
+			// deliver whitespace and unsupported media as empty Text.
+			// Locations remain available to the existing geolocation flow.
+			if command == "menu" || command == "cancel" || (strings.TrimSpace(message.Text) == "" && message.Location == nil) {
+				notices.clear(bot, telegramID)
+				closeDialogs(telegramID)
+				sendPremiumMenu(bot, chatID, "main", inlineNavigation)
+				continue
+			}
+			if command == "timezone" {
+				notices.clear(bot, telegramID)
+				closeDialogs(telegramID)
+				zones.open(ctx, bot, chatID)
+				continue
+			}
+			if command == "notifications" {
+				notices.clear(bot, telegramID)
+				closeDialogs(telegramID)
+				notices.settings(ctx, bot, chatID)
+				continue
+			}
+			if zones.message(ctx, bot, message, command) {
+				continue
+			}
+			if notices.handleMessage(ctx, bot, queries, message, command) {
+				continue
+			}
+
+			// Навигация по справочнику и операциям не меняет финансовые данные.
+			if command != "" {
+				clearPremiumNavigation(bot, chatID)
+				guide.clear(bot, telegramID)
+				history.clear(bot, telegramID)
+			}
+			if command == "start" || command == "menu" || inlineNavigation {
+				money.clear(bot, telegramID)
+				income.clear(bot, telegramID)
+				obligations.clear(bot, telegramID)
+				delete(search.sessions, telegramID)
+				delete(geo.pending, telegramID)
+			}
+			if command == "guide" || command == "operations" || command == "settings" {
+				money.clear(bot, telegramID)
+				income.clear(bot, telegramID)
+				obligations.clear(bot, telegramID)
+				delete(search.sessions, telegramID)
+				delete(geo.pending, telegramID)
+
+				switch command {
+				case "guide":
+					guide.start(bot, message)
+				case "operations":
+					sendPremiumMenu(bot, chatID, "operations", inlineNavigation)
+				case "settings":
+					sendPremiumMenu(bot, chatID, "settings", inlineNavigation)
+				}
+				continue
+			}
+
+			// Новый раздел доходов закрывает остальные диалоги.
+			if command == "income" || command == "incomes" {
+				money.clear(bot, telegramID)
+				obligations.clear(bot, telegramID)
+				delete(search.sessions, telegramID)
+				delete(geo.pending, telegramID)
+				income.start(ctx, bot, queries, message)
+				continue
+			}
+
+			if income.handleMessage(bot, message, command) {
+				continue
+			}
+
+			// Раздел обязательств закрывает предыдущие диалоги.
+			if command == "obligations" {
+				money.clear(bot, telegramID)
+				income.clear(bot, telegramID)
+				delete(search.sessions, telegramID)
+				delete(geo.pending, telegramID)
+				obligations.start(ctx, bot, queries, message)
+				continue
+			}
+
+			if obligations.handleMessage(bot, message, command) {
+				continue
+			}
+
+			// Новый финансовый диалог закрывает прежние сценарии.
+			switch command {
+			case "deposit", "expense", "history":
+				money.clear(bot, telegramID)
+				income.clear(bot, telegramID)
+				delete(search.sessions, telegramID)
+				delete(geo.pending, telegramID)
+
+				if command == "history" {
+					history.start(ctx, bot, queries, telegramID, chatID)
+				} else {
+					kind := "income"
+					if command == "expense" {
+						kind = "expense"
+					}
+					money.start(ctx, bot, queries, message, kind)
+				}
+				continue
+			}
+
+			if money.handleMessage(ctx, bot, queries, message, command) {
+				continue
+			}
 
 			// Запускаем интерактивный поиск заведений.
 			if command == "searchmenu" {
@@ -113,30 +345,6 @@ func Run(
 
 				search.start(bot, message)
 
-				continue
-			}
-
-			// Запускаем настройку дохода.
-			if command == "income" &&
-				message.CommandArguments() == "" {
-
-				delete(geo.pending, telegramID)
-				delete(search.sessions, telegramID)
-
-				income.start(bot, message)
-
-				continue
-			}
-
-			// Продолжаем диалог настройки дохода.
-			if income.handleMessage(
-				ctx,
-				bot,
-				rdb,
-				queries,
-				message,
-				command,
-			) {
 				continue
 			}
 
@@ -193,6 +401,7 @@ func Run(
 					ctx, 5*time.Second,
 				)
 
+				_, lookupErr := queries.GetUserIDByTelegramID(regCtx, telegramID)
 				_, err := service.RegisterUser(
 					regCtx,
 					pool,
@@ -206,23 +415,22 @@ func Run(
 
 					text = "Ошибка регистрации. Попробуйте позже."
 				} else {
-					text = "🦝 Добро пожаловать в Fintech Radar!\n\n" +
-						"Ваш персональный финансовый помощник.\n\n" +
-						"Выберите нужный раздел в меню."
+					section := "main"
+					if errors.Is(lookupErr, pgx.ErrNoRows) {
+						section = "welcome"
+					}
+					sendPremiumMenu(bot, chatID, section)
+					if section == "welcome" {
+						msg := tgbotapi.NewMessage(chatID, "🌍 По умолчанию используется Москва. Выберите свой часовой пояс для календаря и уведомлений.")
+						msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("Выбрать часовой пояс", "tz:open")))
+						_, _ = bot.Send(msg)
+					}
+					continue
 				}
 
 			case "menu":
-				text = "🏠 Главное меню\n\n" +
-					"Выберите нужное действие."
-
-			case "income":
-				text = handleIncome(
-					ctx,
-					rdb,
-					queries,
-					telegramID,
-					message.CommandArguments(),
-				)
+				sendPremiumMenu(bot, chatID, "main", inlineNavigation)
+				continue
 
 			case "status":
 				sendStatusCard(
@@ -243,7 +451,8 @@ func Run(
 				keyboard = homeKeyboard()
 
 			default:
-				text = "Выберите действие в главном меню."
+				sendPremiumMenu(bot, chatID, "main")
+				continue
 			}
 
 			msg := tgbotapi.NewMessage(chatID, text)

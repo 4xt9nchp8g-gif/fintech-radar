@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fintech-radar/internal/storage"
+	"fintech-radar/internal/userclock"
 	"fmt"
 	"log"
 	"time"
@@ -26,7 +27,6 @@ func SetIncomeSettings(
 	incomeDate time.Time,
 	incomeCents int64,
 ) error {
-	today := time.Now().UTC().Truncate(24 * time.Hour)
 
 	if userID <= 0 {
 		return errors.New("некорректный ID пользователя")
@@ -43,7 +43,11 @@ func SetIncomeSettings(
 		0, 0, 0, 0, time.UTC,
 	)
 
-	if !incomeDate.After(today) {
+	loc, err := UserLocation(ctx, queries, userID)
+	if err != nil {
+		return err
+	}
+	if !incomeDate.After(userclock.Date(time.Now(), loc)) {
 		return errors.New("дата дохода должна быть в будущем")
 	}
 

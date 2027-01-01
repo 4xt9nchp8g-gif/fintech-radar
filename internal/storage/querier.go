@@ -9,43 +9,102 @@ import (
 )
 
 type Querier interface {
+	// Перенести дату следующего регулярного дохода
+	AdvanceIncomeSource(ctx context.Context, arg AdvanceIncomeSourceParams) (int64, error)
+	CountUserTransactions(ctx context.Context, userID int64) (int64, error)
 	//создаем основной счет юзера
 	CreateDefaultAccount(ctx context.Context, userID int64) error
+	// Записать факт получения ожидаемого дохода
+	CreateIncomeReceipt(ctx context.Context, arg CreateIncomeReceiptParams) (int64, error)
+	// Создать источник дохода
+	CreateIncomeSource(ctx context.Context, arg CreateIncomeSourceParams) (int64, error)
 	//записать обязатальный будущий платеж пользователя
 	CreateObligation(ctx context.Context, arg CreateObligationParams) (int64, error)
+	// Создать разовый или ежемесячный платёж
+	CreateScheduledObligation(ctx context.Context, arg CreateScheduledObligationParams) (int64, error)
+	// Записать финансовую операцию
+	CreateTransaction(ctx context.Context, arg CreateTransactionParams) (int64, error)
 	//сохраняем пользователя
 	CreateUser(ctx context.Context, telegramID int64) (int64, error)
 	// Создаём пользователя при первой регистрации.
 	CreateUserIfNotExists(ctx context.Context, telegramID int64) error
 	//зачисление средств на счет пользователя
 	CreditAccount(ctx context.Context, arg CreditAccountParams) (int64, error)
+	// Деактивировать источник, сохранив историю поступлений
+	DeactivateIncomeSource(ctx context.Context, arg DeactivateIncomeSourceParams) (int64, error)
 	//списание средств с счета пользователя
 	DebitAccount(ctx context.Context, arg DebitAccountParams) (int64, error)
 	// Удаляем сохранённую домашнюю геопозицию.
 	DeleteHomeLocation(ctx context.Context, id int64) error
+	// Удалить неоплаченное обязательство
+	DeleteUnpaidObligation(ctx context.Context, arg DeleteUnpaidObligationParams) (int64, error)
 	//получаем конкртеный счет конкретного владельца
 	GetAccountBalance(ctx context.Context, arg GetAccountBalanceParams) (int64, error)
+	// Получить основной счёт пользователя
+	GetDefaultAccount(ctx context.Context, userID int64) (GetDefaultAccountRow, error)
 	// Получаем домашнюю геопозицию пользователя.
 	GetHomeLocation(ctx context.Context, id int64) (GetHomeLocationRow, error)
+	// Проверить, был ли конкретный доход уже получен
+	GetIncomeReceipt(ctx context.Context, arg GetIncomeReceiptParams) (IncomeReceipt, error)
+	GetIncomeReceiptForReversal(ctx context.Context, arg GetIncomeReceiptForReversalParams) (IncomeReceipt, error)
 	//Получаем настройки ожидаеомго дохода пользователя
 	GetIncomeSettings(ctx context.Context, id int64) (GetIncomeSettingsRow, error)
+	// Получить конкретный источник дохода пользователя
+	GetIncomeSourceByID(ctx context.Context, arg GetIncomeSourceByIDParams) (IncomeSource, error)
+	// Получить конкретное обязательство пользователя
+	GetObligationByID(ctx context.Context, arg GetObligationByIDParams) (Obligation, error)
+	GetPaidObligationForReversal(ctx context.Context, arg GetPaidObligationForReversalParams) (Obligation, error)
+	// Получить ранее выполненную операцию пользователя
+	GetTransactionByOperationID(ctx context.Context, arg GetTransactionByOperationIDParams) (Transaction, error)
+	// Проверить, отменялась ли операция ранее.
+	GetTransactionReversal(ctx context.Context, id int64) (int64, error)
 	//считаем обязательные расходы пользователя до зарплаты
+	// учитываем и просроченные неоплаченные платежи.
 	GetUpcomingBillsSum(ctx context.Context, arg GetUpcomingBillsSumParams) (int64, error)
 	// Получение юзера по айди в телеграмме
 	GetUserIDByTelegramID(ctx context.Context, telegramID int64) (int64, error)
 	//берем общий баланс пользователя
 	GetUserTotalBalance(ctx context.Context, userID int64) (int64, error)
+	HasLaterActiveIncomeReceipt(ctx context.Context, arg HasLaterActiveIncomeReceiptParams) (bool, error)
+	// Проверить связь с обязательством или источником дохода.
+	IsLinkedFinancialTransaction(ctx context.Context, id int64) (bool, error)
+	// Связать компенсирующую операцию с исходной.
+	LinkTransactionReversal(ctx context.Context, arg LinkTransactionReversalParams) (int64, error)
+	// Получить активные источники дохода пользователя
+	ListIncomeSources(ctx context.Context, userID int64) ([]IncomeSource, error)
 	//выбрать запланированные траты пользователя по дату включительно
 	ListSpendingIntentsUntil(ctx context.Context, arg ListSpendingIntentsUntilParams) ([]ListSpendingIntentsUntilRow, error)
+	// Получить список неоплаченных обязательств пользователя
+	ListUnpaidObligations(ctx context.Context, userID int64) ([]Obligation, error)
 	// Получение списка обязательных платежей пользователя
 	// за указанный период для расчёта финансового прогноза.
+	// Включаем неоплаченные просроченные платежи.
 	ListUpcomingObligations(ctx context.Context, arg ListUpcomingObligationsParams) ([]ListUpcomingObligationsRow, error)
+	// Получить историю операций пользователя
+	ListUserTransactions(ctx context.Context, userID int64) ([]ListUserTransactionsRow, error)
+	ListUserTransactionsPage(ctx context.Context, arg ListUserTransactionsPageParams) ([]ListUserTransactionsPageRow, error)
 	//выбрать аккануты для блокировки
 	LockAccountForUpdate(ctx context.Context, arg LockAccountForUpdateParams) (Account, error)
+	// Заблокировать источник перед подтверждением дохода
+	LockIncomeSourceForUpdate(ctx context.Context, arg LockIncomeSourceForUpdateParams) (IncomeSource, error)
+	// Заблокировать обязательство перед оплатой
+	LockObligationForUpdate(ctx context.Context, arg LockObligationForUpdateParams) (Obligation, error)
+	// Заблокировать исходную операцию перед отменой.
+	LockTransactionForReversal(ctx context.Context, arg LockTransactionForReversalParams) (Transaction, error)
+	MarkIncomeReceiptReversed(ctx context.Context, id int64) (int64, error)
+	// Отметить обязательство оплаченным
+	MarkObligationPaid(ctx context.Context, arg MarkObligationPaidParams) (int64, error)
+	ReopenPaidObligation(ctx context.Context, arg ReopenPaidObligationParams) (int64, error)
+	RestoreIncomeSourceDate(ctx context.Context, arg RestoreIncomeSourceDateParams) (int64, error)
 	// Сохраняем домашнюю геопозицию пользователя.
 	SetHomeLocation(ctx context.Context, arg SetHomeLocationParams) error
 	//обновляем дату и сумму зарплаты конкретного пользователя
 	SetIncomeSettings(ctx context.Context, arg SetIncomeSettingsParams) error
+	SetTransactionCategoryID(ctx context.Context, arg SetTransactionCategoryIDParams) error
+	UpdateActiveIncomeCategory(ctx context.Context, arg UpdateActiveIncomeCategoryParams) (int64, error)
+	// Обновить настройки источника дохода
+	UpdateIncomeSource(ctx context.Context, arg UpdateIncomeSourceParams) (int64, error)
+	UpdateUnpaidObligationCategory(ctx context.Context, arg UpdateUnpaidObligationCategoryParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

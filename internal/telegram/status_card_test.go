@@ -30,10 +30,10 @@ func TestCardMoneyFormatting(t *testing.T) {
 func TestCardPNG(t *testing.T) {
 	data := statusData{
 		BalanceCents: 1300000,
-		IncomeCents: 6000000,
-		LimitCents: 65000,
-		IncomeDate: time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
-		DaysLeft: 20,
+		IncomeCents:  6000000,
+		LimitCents:   65000,
+		IncomeDate:   time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
+		DaysLeft:     20,
 	}
 	b1, err := renderStatusCard(data)
 	if err != nil {
@@ -46,6 +46,15 @@ func TestCardPNG(t *testing.T) {
 	if got := img.Bounds().Size(); got.X != 1122 || got.Y != 1402 {
 		t.Fatalf("unexpected card size: %v", got)
 	}
+	data.ObligationsCents = 160000
+	obligationsPNG, err := renderStatusCard(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(b1, obligationsPNG) {
+		t.Fatal("changing obligations did not change the PNG")
+	}
+
 	data.LimitCents = 0
 	b2, err := renderStatusCard(data)
 	if err != nil {
@@ -57,6 +66,7 @@ func TestCardPNG(t *testing.T) {
 	data.LimitCents = math.MaxInt64
 	data.BalanceCents = math.MaxInt64
 	data.IncomeCents = math.MaxInt64
+	data.ObligationsCents = math.MaxInt64
 	if _, err := renderStatusCard(data); err != nil {
 		t.Fatalf("large amounts: %v", err)
 	}

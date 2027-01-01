@@ -10,3 +10,9 @@
 coverage.out
 
 .DS_Store
+coverage-*.out
+.fintech-backup-*/
+radar-card-previews/
+__pycache__/
+.venv/
+.pytest_cache/

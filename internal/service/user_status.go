@@ -9,46 +9,65 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/redis/go-redis/v9"
 )
 
-// calculateUserLimit читает общий баланс и обязательные платежи пользователя
-// из PostgreSQL и возвращает дневной лимит в копейках.
-// Платежи учитываются с today включительно до дня зарплаты.
+// calculateUserLimit учитывает неоплаченные обязательства,
+// включая просроченные платежи и будущие ежемесячные повторения.
 func calculateUserLimit(
 	ctx context.Context,
 	queries *storage.Queries,
 	userID int64,
 	today, salaryDate time.Time,
 ) (int64, error) {
-	total_balance, err := queries.GetUserTotalBalance(ctx, userID)
+	today = incomeCalendarDate(today)
+	salaryDate = incomeCalendarDate(salaryDate)
+
+	if !salaryDate.After(today) {
+		return 0, nil
+	}
+
+	balance, err := queries.GetUserTotalBalance(ctx, userID)
 	if err != nil {
-		return 0, fmt.Errorf("Получение итогового баланса: %w", err)
+		return 0, fmt.Errorf("получить баланс: %w", err)
 	}
-	params := storage.GetUpcomingBillsSumParams{
-		UserID:    userID,
-		DueDate:   pgtype.Date{Time: today, Valid: true},
-		DueDate_2: pgtype.Date{Time: salaryDate, Valid: true},
-	}
-	total_obligation, err := queries.GetUpcomingBillsSum(ctx, params)
+
+	items, err := queries.ListUnpaidObligations(ctx, userID)
 	if err != nil {
-		return 0, fmt.Errorf("Получение итоговых трат до зп: %w", err)
+		return 0, fmt.Errorf("получить обязательства: %w", err)
 	}
-	// Обе даты передаём на полночь UTC, чтобы деление на 24 часа дало число дней.
-	daysUntilIncome := int64(salaryDate.Sub(today) / (24 * time.Hour))
-	result_sum := domain.CalculateDailySafeToSpend(total_balance, total_obligation, daysUntilIncome)
-	return result_sum, nil
+
+	totalObligations, err := SumProjectedObligations(
+		items, today, salaryDate,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("рассчитать обязательства: %w", err)
+	}
+
+	daysUntilIncome := int64(
+		salaryDate.Sub(today) / (24 * time.Hour),
+	)
+
+	return domain.CalculateDailySafeToSpend(
+		balance,
+		totalObligations,
+		daysUntilIncome,
+	), nil
 }
 
+// Версия кэша защищает от использования старых расчётов лимита.
+const userStatusCacheVersion = 2
+
 type cachedUserStatus struct {
+	Version    int    `json:"version"`
 	Today      string `json:"today"`
 	SalaryDate string `json:"salary_date"`
 	Limit      int64  `json:"limit"`
 }
 
 // GetUserStatus возвращает дневной лимит пользователя в копейках.
-// Сначала читает лимит из Redis. При промахе рассчитывает его и кэширует на час.
+// Сначала читает лимит из Redis, при промахе рассчитывает
+// и кэширует результат на час.
 func GetUserStatus(
 	ctx context.Context,
 	rdb *redis.Client,
@@ -56,27 +75,32 @@ func GetUserStatus(
 	userID int64,
 	today, salaryDate time.Time,
 ) (int64, error) {
+	today = incomeCalendarDate(today)
+	salaryDate = incomeCalendarDate(salaryDate)
+
 	key := fmt.Sprintf("user:status:%d", userID)
 
-	todayStr := today.Format("2006-01-02")
-	salaryStr := salaryDate.Format("2006-01-02")
+	todayStr := today.Format(time.DateOnly)
+	salaryStr := salaryDate.Format(time.DateOnly)
 
-	// Проверяем кэш
+	// Проверяем кэш.
 	value, err := rdb.Get(ctx, key).Result()
 
 	if err == nil {
 		var cached cachedUserStatus
 
 		if json.Unmarshal([]byte(value), &cached) == nil &&
+			cached.Version == userStatusCacheVersion &&
 			cached.Today == todayStr &&
 			cached.SalaryDate == salaryStr {
+
 			return cached.Limit, nil
 		}
 	} else if !errors.Is(err, redis.Nil) {
 		return 0, fmt.Errorf("прочитать статус из Redis: %w", err)
 	}
 
-	// Рассчитываем лимит
+	// Рассчитываем лимит.
 	limit, err := calculateUserLimit(
 		ctx, queries, userID, today, salaryDate,
 	)
@@ -84,8 +108,9 @@ func GetUserStatus(
 		return 0, fmt.Errorf("рассчитать лимит: %w", err)
 	}
 
-	// Подготавливаем данные для кэша
+	// Подготавливаем данные для кэша.
 	cached := cachedUserStatus{
+		Version:    userStatusCacheVersion,
 		Today:      todayStr,
 		SalaryDate: salaryStr,
 		Limit:      limit,
@@ -96,7 +121,7 @@ func GetUserStatus(
 		return 0, fmt.Errorf("сериализация кэша: %w", err)
 	}
 
-	// Сохраняем кэш на час
+	// Сохраняем кэш на час.
 	if err := rdb.Set(ctx, key, data, time.Hour).Err(); err != nil {
 		return 0, fmt.Errorf("сохранить статус в Redis: %w", err)
 	}
@@ -104,16 +129,18 @@ func GetUserStatus(
 	return limit, nil
 }
 
-// удаляем ключ после изменения баланса
+// InvalidateUserStatus удаляет кэш после изменения финансовых данных.
 func InvalidateUserStatus(
 	ctx context.Context,
 	rdb *redis.Client,
 	userID int64,
 ) error {
 	key := fmt.Sprintf("user:status:%d", userID)
+
 	err := rdb.Del(ctx, key).Err()
 	if err != nil {
 		return fmt.Errorf("удалить статус из Redis: %w", err)
 	}
+
 	return nil
 }
